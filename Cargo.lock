@@ -383,6 +383,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "capnp"
+version = "0.28.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d9952f6bc2f7bd6b3d8b09240ec4cb3bd4702e170768d94b621e0ab89c78499"
+dependencies = [
+ "embedded-io 0.7.1",
+]
+
+[[package]]
 name = "capnpc"
 version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2825,7 +2834,7 @@ version = "0.6.3"
 dependencies = [
  "anyhow",
  "backoff",
- "capnp 0.21.7",
+ "capnp 0.28.3",
  "capnpc 0.21.4",
  "clap",
  "dashmap",
