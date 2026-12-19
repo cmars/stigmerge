@@ -95,7 +95,7 @@ async fn main() -> std::result::Result<(), Error> {
     // Resolve bootstrap share keys and want_index_digest
     let mut index = None;
     if let Some(ref want_index_digest) = args.want_index_digest {
-        for share_key_str in args.share_keys.iter() {
+        if let Some(share_key_str) = args.share_keys.first() {
             let share_key: RecordKey = share_key_str.parse()?;
             let want_index_digest = hex::decode(want_index_digest.clone())?;
             let want_index_digest: [u8; 32] = want_index_digest
@@ -106,7 +106,6 @@ async fn main() -> std::result::Result<(), Error> {
             let mut remote_share = share_resolver.add_share(&share_key).await?;
             if remote_share.index.digest()? == want_index_digest {
                 index = Some(remote_share.index);
-                break;
             } else {
                 return Err(Error::msg(
                     "remote share does not match wanted index digest",
