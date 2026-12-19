@@ -87,7 +87,9 @@ impl<C: Connection + Send + Sync + 'static> PeerGossip<C> {
                     }
                 }
                 _ = peer_reannounce_interval.tick() => {
-                    if let Err(err) = self.advertise_self().await {
+                    if let Err(err) = backoff_retry!(cancel, retry, {
+                        self.advertise_self().await?;
+                    }) {
                         warn!(?err, "reannounce self to known peers");
                     }
                     trace!(after = ?peer_reannounce_interval.period(), "reannounced self to known peers");

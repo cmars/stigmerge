@@ -19,10 +19,20 @@ macro_rules! backoff_retry {
             let mut _final_result = Ok(());
             let mut _attempt = 0u32;
             loop {
-                let _result = async {
-                    $attempt
-                    Ok::<(), backoff::Error<$crate::Error>>(())
-                }.await;
+                // The attempt is cancel-aware: when the token fires while an
+                // attempt is in flight, the attempt future is dropped — which
+                // releases any `tokio::sync::Mutex` guard it held — and the
+                // task returns CancelError instead of hanging on a stuck await.
+                let _result = tokio::select! {
+                    res = async {
+                        $attempt
+                        Ok::<(), backoff::Error<$crate::Error>>(())
+                    } => res,
+                    _ = $cancel.cancelled() => {
+                        _final_result = Err($crate::CancelError.into());
+                        break;
+                    }
+                };
                 match _result {
                     Ok(()) => {
                         if _attempt > 0 {

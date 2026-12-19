@@ -3,6 +3,7 @@ use std::io::Write;
 use tempfile::NamedTempFile;
 
 pub mod error;
+pub mod fault;
 
 pub fn temp_file(pattern: u8, count: usize) -> NamedTempFile {
     let mut tempf = NamedTempFile::new().expect("temp file");
