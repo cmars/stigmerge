@@ -38,12 +38,15 @@ impl App {
     }
 
     pub async fn run(&mut self) -> Result<()> {
-        self.multi_progress
-            .println(format!("🐝 stigmerge {}", env!("CARGO_PKG_VERSION")))?;
+        let banner = format!("🐝 stigmerge {}", env!("CARGO_PKG_VERSION"));
 
         if self.cli.version() {
+            // MultiProgress::println prints nothing unless it is drawing
+            // progress bars on a terminal.
+            println!("{banner}");
             return Ok(());
         }
+        self.multi_progress.println(banner)?;
 
         if self.cli.no_ui() {
             initialize_stdout_logging()
