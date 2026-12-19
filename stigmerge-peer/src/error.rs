@@ -73,3 +73,28 @@ pub fn is_unrecoverable(e: &Error) -> bool {
 pub fn is_lagged<T>(result: &std::result::Result<T, broadcast::error::RecvError>) -> bool {
     matches!(result, Err(broadcast::error::RecvError::Lagged(_)))
 }
+
+/// The recovery disposition of a failed operation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Retry with backoff and restart the task.
+    Transient,
+    /// End the process with diagnostics.
+    Permanent,
+    /// Shut down cleanly.
+    Cancelled,
+}
+
+/// Classify an error into its recovery disposition, built on the error
+/// predicates above: a cancelled error is Cancelled, an unrecoverable error
+/// (Unrecoverable or a Veilid Shutdown/Unimplemented code) is Permanent,
+/// everything else is Transient.
+pub fn classify(e: &Error) -> Failure {
+    if is_cancelled(e) {
+        Failure::Cancelled
+    } else if is_unrecoverable(e) {
+        Failure::Permanent
+    } else {
+        Failure::Transient
+    }
+}
