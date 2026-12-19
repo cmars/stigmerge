@@ -130,7 +130,7 @@ impl ShareAnnounce {
 
         // Establish and open peer & share records. These block on Veilid network attachment.
         let mut peers_record = StablePeersRecord::new_local(conn, &index).await?;
-        let have_record = StableHaveMap::new_local(conn, &index).await?;
+        let mut have_record = StableHaveMap::new_local(conn, &index).await?;
         let mut share_record = StableShareRecord::new_local(conn, &index).await?;
 
         let (mut header, route_id) = {
@@ -157,6 +157,10 @@ impl ShareAnnounce {
 
         share_record.write_header(conn, &header).await?;
         share_record.write_index(conn, &index).await?;
+
+        // Peers resolving this share read the have map the header refers
+        // to, so a newly created one has to be published along with it.
+        have_record.sync(conn).await?;
 
         Ok(ShareAnnounce {
             index,
@@ -374,11 +378,19 @@ mod tests {
             .expect("announce");
 
         let set_dht_key_calls = set_dht_key_calls.lock().unwrap();
-        assert_eq!(set_dht_key_calls.len(), 2);
+        assert_eq!(set_dht_key_calls.len(), 3);
 
         assert_eq!(&set_dht_key_calls[0].0, announce.share_record.share_key());
         let announced_header = Header::decode(set_dht_key_calls[0].2.as_slice()).unwrap();
         assert_eq!(announced_header.route_data(), b"route data".as_slice());
+
+        // The have map the header refers to is published too, with no pieces
+        // yet, so that peers can resolve this share right away.
+        let have_map_ref = announced_header.have_map().expect("have map ref");
+        assert_eq!(
+            set_dht_key_calls[2],
+            (have_map_ref.key().clone(), 0, vec![0u8])
+        );
 
         let (payload_pieces, file_specs) =
             <(Vec<PayloadPiece>, Vec<FileSpec>)>::decode(set_dht_key_calls[1].2.as_slice())

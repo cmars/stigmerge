@@ -81,7 +81,7 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
                             let piece_index = piece_state.piece_index().try_into().unwrap();
                             self.have_map.update_piece(piece_index, true).await?;
                             if piece_state.index_complete() {
-                                self.have_map.sync(&mut self.inner.lock().await.conn).await?;
+                                self.sync_have_map().await;
                             }
                         }
                     };
@@ -122,9 +122,18 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
                     })?;
                 }
                 _ = have_map_sync_interval.tick() => {
-                    self.have_map.sync(&mut self.inner.lock().await.conn).await?;
+                    self.sync_have_map().await;
                 }
             }
+        }
+    }
+
+    /// Publish the have map. A failed write is retried on the next sync
+    /// interval; it must not stop the seeder from answering block requests.
+    async fn sync_have_map(&mut self) {
+        let mut inner = self.inner.lock().await;
+        if let Err(err) = self.have_map.sync(&mut inner.conn).await {
+            warn!(?err, "sync have map");
         }
     }
 }
