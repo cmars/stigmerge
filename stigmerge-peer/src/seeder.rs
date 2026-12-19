@@ -78,11 +78,18 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
 
                         }
                         Ok(piece_state) => {
-                            let piece_index = piece_state.piece_index().try_into().unwrap();
-                            self.have_map.update_piece(piece_index, true).await?;
-                            if piece_state.index_complete() {
-                                self.have_map.sync(&mut self.inner.lock().await.conn).await?;
-                            }
+                            // A failed DHT write must retry, not end the seeder:
+                            // the have-map update and sync go through backoff
+                            // retry so a transient error is retried in place.
+                            backoff_retry!(cancel, retry, {
+                                let piece_index = piece_state.piece_index().try_into().unwrap();
+                                self.have_map.update_piece(piece_index, true).await?;
+                                if piece_state.index_complete() {
+                                    self.have_map
+                                        .sync(&mut self.inner.lock().await.conn)
+                                        .await?;
+                                }
+                            })?;
                         }
                     };
                 }
@@ -122,7 +129,10 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
                     })?;
                 }
                 _ = have_map_sync_interval.tick() => {
-                    self.have_map.sync(&mut self.inner.lock().await.conn).await?;
+                    // A failed DHT write must retry, not end the seeder.
+                    backoff_retry!(cancel, retry, {
+                        self.have_map.sync(&mut self.inner.lock().await.conn).await?;
+                    })?;
                 }
             }
         }
@@ -151,14 +161,13 @@ impl UpdateHandler for BlockRequestHandler {
     fn app_call(&self, app_call: &VeilidAppCall) {
         match proto::Request::decode(app_call.message()) {
             Ok(proto::Request::BlockRequest(block_req)) => {
-                let _ = self
-                    .block_request_tx
-                    .send((app_call.id(), block_req))
-                    .map_err(|err| {
-                        error!(?err, "send block request to seeder");
-                        self.cancel.cancel();
-                        err
-                    });
+                // A SendError means the seeder's run loop is already dead;
+                // cancelling here would turn one dead task into an app-wide
+                // shutdown, so the handler logs the dead consumer and leaves
+                // the supervision response to the supervisor.
+                if let Err(err) = self.block_request_tx.send((app_call.id(), block_req)) {
+                    error!(?err, "block request consumer task is dead");
+                }
             }
             Ok(_) => {}
             Err(err) => {

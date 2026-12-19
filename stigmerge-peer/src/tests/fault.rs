@@ -3,15 +3,29 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use backoff::ExponentialBackoff;
+use stigmerge_fileindex::{Indexer, BLOCK_SIZE_BYTES, PIECE_SIZE_BLOCKS};
 use tempfile::TempDir;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-use veilid_core::{BareRecordKey, CRYPTO_KIND_VLD0, RecordKey};
+use veilid_core::{
+    BareRecordKey, CRYPTO_KIND_VLD0, OperationId, RecordKey, VeilidAPIError, VeilidAppCall,
+};
 use veilnet::connection::{
-    testing::{create_test_api, StubAPI, StubRoutingContext},
-    RoutingContext,
+    testing::{create_test_api, StubAPI, StubConnection, StubRoutingContext},
+    RoutingContext, UpdateHandler,
 };
 
-use crate::{is_cancelled, Retry};
+use crate::{
+    content_addressable::ContentAddressable,
+    is_cancelled,
+    piece_verifier::PieceVerifier,
+    proto::{self, Encoder, Header},
+    seeder::Seeder,
+    tests::temp_file,
+    types::{LocalShareInfo, PieceState},
+    Retry,
+};
 
 /// A stub API call that never completes must not hang the retry task: when the
 /// cancel token fires, `backoff_retry!` interrupts the in-flight attempt and
@@ -58,4 +72,179 @@ async fn test_retry_cancel_interrupts_hung_attempt() {
     assert!(is_cancelled(&err), "expected a cancellation error, got: {err:?}");
 
     drop(stuck_holder);
+}
+
+/// A transient DHT write failure must not end the seeder: the stub
+/// `set_dht_value` fails the first N calls with a transient Veilid error and
+/// then succeeds, and the seeder keeps serving block requests throughout.
+#[tokio::test]
+async fn test_transient_dht_write_failure_keeps_seeder_running() {
+    // One piece of local content to seed.
+    const TRANSIENT_FAILURES: usize = 3;
+    let tf = temp_file(0xa5u8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS);
+    let indexer = Indexer::from_file(tf.path()).await.expect("indexer");
+    let mut index = indexer.index().await.expect("index");
+
+    // A stub connection whose set_dht_value fails the first TRANSIENT_FAILURES
+    // calls with a transient Veilid error, then succeeds.
+    let temp_dir = TempDir::new().unwrap();
+    let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+    let mut api = StubAPI::new(veilid_api);
+
+    // Capture the seeder's block-request replies so the test can observe them.
+    let replies = Arc::new(std::sync::Mutex::new(vec![]));
+    {
+        let replies = replies.clone();
+        api.app_call_reply = Arc::new(tokio::sync::Mutex::new(move |call_id, message| {
+            replies.lock().unwrap().push((call_id, message));
+            Ok(())
+        }));
+    }
+    let mut rc = StubRoutingContext::new(api);
+
+    let set_dht_calls: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
+    let successful_writes: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
+    {
+        let remaining_failures = Arc::new(std::sync::Mutex::new(TRANSIENT_FAILURES));
+        let set_dht_calls = set_dht_calls.clone();
+        let successful_writes = successful_writes.clone();
+        rc.set_dht_value = Arc::new(tokio::sync::Mutex::new(
+            move |_key, _subkey, _data, _options| {
+                *set_dht_calls.lock().unwrap() += 1;
+                let mut remaining = remaining_failures.lock().unwrap();
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    Err(VeilidAPIError::TryAgain {
+                        message: "injected transient DHT write failure".into(),
+                    })
+                } else {
+                    *successful_writes.lock().unwrap() += 1;
+                    Ok(None)
+                }
+            },
+        ));
+    }
+
+    // Capture the seeder's block-request handler so the test can deliver block
+    // requests to it.
+    let captured_handler: Arc<std::sync::Mutex<Option<Box<dyn UpdateHandler + Send + Sync>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (handler_ready_tx, handler_ready_rx) = flume::unbounded();
+    let mut conn = StubConnection::new(rc);
+    {
+        let captured_handler = captured_handler.clone();
+        conn.add_update_handler = Arc::new(std::sync::Mutex::new(move |handler| {
+            *captured_handler.lock().unwrap() = Some(handler);
+            let _ = handler_ready_tx.send(());
+        }));
+    }
+    conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+    let share = LocalShareInfo {
+        key: RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default()),
+        header: Header::new([0xab; 32], 42, 1, [0xcd; 99].as_slice(), None, None),
+        want_index: index.clone(),
+        want_index_digest: index.digest().expect("index digest"),
+        root: tf.path().parent().unwrap().to_path_buf(),
+    };
+    let verifier = PieceVerifier::new(Arc::new(RwLock::new(index))).await;
+
+    let cancel = CancellationToken::new();
+    // A fast backoff so the injected transient failures don't slow the test.
+    let retry = Retry(Arc::new(tokio::sync::Mutex::new(ExponentialBackoff {
+        initial_interval: Duration::from_millis(10),
+        multiplier: 2.0,
+        max_interval: Duration::from_millis(50),
+        max_elapsed_time: Some(Duration::from_secs(60)),
+        ..Default::default()
+    })));
+
+    let seeder = Seeder::new(conn, share, verifier.clone()).await.expect("seeder");
+    let seeder_task = tokio::spawn(seeder.run(cancel.clone(), retry));
+
+    // The seeder must register its block-request handler before it can serve.
+    tokio::time::timeout(Duration::from_secs(10), handler_ready_rx.recv_async())
+        .await
+        .expect("seeder must register its block request handler")
+        .expect("handler notification channel must stay open");
+    let handler = captured_handler
+        .lock()
+        .unwrap()
+        .take()
+        .expect("seeder must register its block request handler");
+
+    // Notify the seeder of a complete piece; its have-map sync writes the piece
+    // map to the DHT, where the stub fails the first TRANSIENT_FAILURES writes.
+    verifier
+        .update_piece(PieceState {
+            file_index: 0,
+            piece_index: 0,
+            piece_offset: 0,
+            block_count: PIECE_SIZE_BLOCKS,
+            blocks: 0xffffffff,
+        })
+        .await
+        .expect("update piece");
+
+    // The transient failures must be retried until the write succeeds, and the
+    // seeder task must still be running afterward.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if *successful_writes.lock().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transient DHT write failures must be retried until success");
+    assert!(
+        !seeder_task.is_finished(),
+        "seeder must keep running after transient DHT write failures"
+    );
+
+    // The seeder must still serve block requests for the verified piece.
+    let block_req = proto::Request::BlockRequest(proto::BlockRequest {
+        piece: 0,
+        block: 0,
+    });
+    let app_call = VeilidAppCall::new(
+        None,
+        None,
+        block_req.encode().expect("encode block request"),
+        OperationId::from(42u64),
+    );
+    handler.app_call(&app_call);
+
+    let (call_id, reply) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(reply) = replies.lock().unwrap().first().cloned() {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("seeder must keep serving block requests");
+    assert_eq!(call_id, OperationId::from(42u64));
+    assert_eq!(reply.len(), BLOCK_SIZE_BYTES);
+    assert!(reply.iter().all(|&b| b == 0xa5));
+
+    // Exactly TRANSIENT_FAILURES failures plus one successful write: the
+    // injected transient errors were retried, not fatal.
+    assert_eq!(
+        *set_dht_calls.lock().unwrap(),
+        TRANSIENT_FAILURES + 1,
+        "expected exactly {} set_dht_value calls",
+        TRANSIENT_FAILURES + 1
+    );
+
+    // Cancellation ends the seeder with a cancellation error.
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(5), seeder_task)
+        .await
+        .expect("seeder task must end on cancellation")
+        .expect("seeder task must not panic")
+        .expect_err("seeder must end with a cancellation error");
+    assert!(is_cancelled(&err), "expected a cancellation error, got: {err:?}");
 }

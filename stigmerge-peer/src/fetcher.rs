@@ -16,7 +16,7 @@ use veilnet::Connection;
 
 use crate::block_fetcher::BlockFetcher;
 use crate::content_addressable::ContentAddressable;
-use crate::error::{CancelError, Unrecoverable};
+use crate::error::{classify, CancelError, Failure, Unrecoverable};
 use crate::piece_leases::{
     self, CompletionResult, FailureReason, LeaseManagerConfig, PieceLease, PieceLeaseManager,
     RejectedReason,
@@ -154,15 +154,23 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                 {
                     let cancel_iter = cancel.clone();
                     self.state = match self.state {
-                        // TODO: map permanent errors
+                        // Only unrecoverable failures are permanent; a
+                        // transient failure retries with backoff (T1
+                        // classification).
                         State::Indexing => self
                             .index(cancel_iter)
                             .await
-                            .map_err(backoff::Error::Permanent)?,
+                            .map_err(|err| match classify(&err) {
+                                Failure::Permanent => backoff::Error::Permanent(err),
+                                Failure::Transient | Failure::Cancelled => err.into(),
+                            })?,
                         State::Planning { ref have_index } => self
                             .plan(cancel_iter, have_index.clone())
                             .await
-                            .map_err(backoff::Error::Permanent)?,
+                            .map_err(|err| match classify(&err) {
+                                Failure::Permanent => backoff::Error::Permanent(err),
+                                Failure::Transient | Failure::Cancelled => err.into(),
+                            })?,
                         State::Fetching => self.fetch(cancel_iter).await?,
                         State::Done => {
                             info!("done");

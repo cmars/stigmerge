@@ -320,12 +320,15 @@ impl DeadRoutesHandler {
 impl UpdateHandler for DeadRoutesHandler {
     fn route_change(&self, change: &VeilidRouteChange) {
         if !change.dead_remote_routes.is_empty() {
+            // A SendError means the consumer task is already dead; cancelling
+            // here would turn one dead task into an app-wide shutdown, so the
+            // handler logs the dead consumer and leaves the supervision
+            // response to the supervisor.
             if let Err(err) = self
                 .dead_routes_tx
                 .send(change.dead_remote_routes.to_owned())
             {
-                warn!(?err, "failed to send route change");
-                self.cancel.cancel();
+                warn!(?err, "route change consumer task is dead");
             }
         }
     }
