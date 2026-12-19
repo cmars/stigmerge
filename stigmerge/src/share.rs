@@ -83,7 +83,6 @@ pub enum Event {
 pub struct Share<C: Connection> {
     conn: C,
     mode: Mode,
-    retry: Retry,
 
     events_tx: broadcast::Sender<Event>,
     events_rx: broadcast::Receiver<Event>,
@@ -99,7 +98,6 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
         let share = Self {
             conn,
             mode,
-            retry: Retry::default(),
             events_tx,
             events_rx,
             tasks: JoinSet::new(),
@@ -121,10 +119,14 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
             Mode::Fetch { ref root, .. } => root.to_owned(),
         };
 
+        // Each supervised task below gets its own backoff state: a component's
+        // failures advance only its own interval, and its exhausted path resets
+        // only its own window.
+
         // Set up share resolver
         let (share_resolver, resolver_task) = share_resolver::ShareResolver::new_task(
             cancel.clone(),
-            self.retry.clone(),
+            Retry::default(),
             self.conn.clone(),
             &root,
         );
@@ -227,7 +229,7 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
         let share = {
             let share_announcer = share_announcer::ShareAnnouncer::new(
                 cancel.clone(),
-                self.retry.clone(),
+                Retry::default(),
                 self.conn.clone(),
                 index.clone(),
             )
@@ -252,7 +254,7 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
         let peer_gossip =
             PeerGossip::new(self.conn.clone(), share.clone(), share_resolver.clone()).await?;
         {
-            let retry = self.retry.clone();
+            let retry = Retry::default();
             let cancel = cancel.clone();
             self.tasks.spawn(async move {
                 peer_gossip.run(cancel, retry).await.map_err(|err| {
@@ -270,7 +272,7 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
         let seeder =
             seeder::Seeder::new(self.conn.clone(), share.clone(), piece_verifier.clone()).await?;
         self.tasks
-            .spawn(seeder.run(cancel.clone(), self.retry.clone()));
+            .spawn(seeder.run(cancel.clone(), Retry::default()));
 
         match &self.mode {
             Mode::Seed { .. } => {
@@ -316,7 +318,7 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                     self.events_tx.clone(),
                 ));
                 self.tasks
-                    .spawn(fetcher.run(cancel.clone(), self.retry.clone()));
+                    .spawn(fetcher.run(cancel.clone(), Retry::default()));
             }
         }
 

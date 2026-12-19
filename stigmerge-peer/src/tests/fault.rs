@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use backoff::ExponentialBackoff;
+use backoff::{backoff::Backoff, ExponentialBackoff};
 use stigmerge_fileindex::{Indexer, BLOCK_SIZE_BYTES, PIECE_SIZE_BLOCKS};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
@@ -247,4 +247,139 @@ async fn test_transient_dht_write_failure_keeps_seeder_running() {
         .expect("seeder task must not panic")
         .expect_err("seeder must end with a cancellation error");
     assert!(is_cancelled(&err), "expected a cancellation error, got: {err:?}");
+}
+
+/// A backoff that records the intervals it hands out and every reset it receives,
+/// so a test can compare two components' retry windows exactly.
+#[derive(Clone)]
+struct RecordingBackoff {
+    inner: ExponentialBackoff,
+    /// Every interval handed out, in draw order. `None` is the exhausted window.
+    drawn: Arc<std::sync::Mutex<Vec<Option<Duration>>>>,
+    /// Reset calls received.
+    resets: Arc<std::sync::Mutex<usize>>,
+}
+
+impl RecordingBackoff {
+    fn new(initial_interval: Duration, max_elapsed_time: Option<Duration>) -> Self {
+        Self {
+            inner: ExponentialBackoff {
+                // `next_backoff` advances `current_interval`, so both have to
+                // start at the initial interval.
+                initial_interval,
+                current_interval: initial_interval,
+                // No randomization: the drawn intervals are exactly predictable.
+                randomization_factor: 0.0,
+                max_elapsed_time,
+                ..Default::default()
+            },
+            drawn: Arc::new(std::sync::Mutex::new(Vec::new())),
+            resets: Arc::new(std::sync::Mutex::new(0)),
+        }
+    }
+}
+
+impl Backoff for RecordingBackoff {
+    fn reset(&mut self) {
+        *self.resets.lock().unwrap() += 1;
+        self.inner.reset();
+    }
+
+    fn next_backoff(&mut self) -> Option<Duration> {
+        let interval = self.inner.next_backoff();
+        self.drawn.lock().unwrap().push(interval);
+        interval
+    }
+}
+
+/// Each component draws from its own backoff: when one component exhausts its
+/// window, `backoff_retry!` resets only the owning component's state and leaves
+/// the other component's interval sequence untouched.
+#[tokio::test]
+async fn test_backoff_reset_isolated_between_components() {
+    // Component B fails this many times before its attempt succeeds.
+    const B_FAILURES: usize = 3;
+
+    // Component A's window is shorter than its first interval, so its very first
+    // draw exhausts it: `next_backoff` returns None and the macro takes the
+    // exhausted path, which resets A's window.
+    let a = RecordingBackoff::new(Duration::from_secs(1), Some(Duration::from_millis(10)));
+    // Component B has no elapsed-time cap, so its draws keep advancing.
+    let b = RecordingBackoff::new(Duration::from_millis(20), None);
+    let retry_a = Retry(Arc::new(tokio::sync::Mutex::new(a.clone())));
+    let retry_b = Retry(Arc::new(tokio::sync::Mutex::new(b.clone())));
+
+    let cancel = CancellationToken::new();
+    let a_cancel = cancel.child_token();
+    let b_cancel = cancel.child_token();
+    let a_attempts = Arc::new(std::sync::Mutex::new(0usize));
+    let a_exhausted = Arc::new(std::sync::Mutex::new(0usize));
+    let b_attempts = Arc::new(std::sync::Mutex::new(0usize));
+
+    // Both components run concurrently, each with its own backoff state.
+    let a_task = tokio::spawn({
+        let a_attempts = a_attempts.clone();
+        let a_exhausted = a_exhausted.clone();
+        async move {
+            backoff_retry!(a_cancel, retry_a, {
+                *a_attempts.lock().unwrap() += 1;
+                Err(anyhow::anyhow!("injected transient failure"))?;
+            }, {
+                *a_exhausted.lock().unwrap() += 1;
+            })
+        }
+    });
+    let b_task = tokio::spawn({
+        let b_attempts = b_attempts.clone();
+        async move {
+            backoff_retry!(b_cancel, retry_b, {
+                let mut attempts = b_attempts.lock().unwrap();
+                *attempts += 1;
+                if *attempts <= B_FAILURES {
+                    Err(anyhow::anyhow!("injected transient failure"))?;
+                }
+                // Reaching the end of the block without a `?` is how the attempt
+                // reports success to the macro.
+            })
+        }
+    });
+
+    // Component A exhausts its window and the macro's exhausted path resets it.
+    let err = tokio::time::timeout(Duration::from_secs(10), a_task)
+        .await
+        .expect("exhausted component must end within a bound")
+        .expect("component task must not panic")
+        .expect_err("an exhausted window must surface the failure");
+    assert!(!is_cancelled(&err), "exhaustion is not cancellation: {err:?}");
+    assert_eq!(*a_attempts.lock().unwrap(), 1, "A drew exactly one interval");
+    assert_eq!(*a_exhausted.lock().unwrap(), 1, "A's exhausted path ran once");
+    assert_eq!(*a.resets.lock().unwrap(), 1, "A's window was reset once");
+    assert_eq!(
+        *a.drawn.lock().unwrap(),
+        vec![None],
+        "A's window exhausted on its first draw"
+    );
+
+    // Component B is unaffected: it drew its own increasing intervals and was
+    // never reset, even though a sibling component exhausted and reset its own.
+    tokio::time::timeout(Duration::from_secs(10), b_task)
+        .await
+        .expect("healthy component must end within a bound")
+        .expect("component task must not panic")
+        .expect("B's attempt succeeds after its transient failures");
+    assert_eq!(
+        *b.resets.lock().unwrap(),
+        0,
+        "a sibling's reset must not reset B's window"
+    );
+    assert_eq!(
+        *b.drawn.lock().unwrap(),
+        // B's own 1.5-multiplier progression, starting at its 20ms interval.
+        vec![
+            Some(Duration::from_millis(20)),
+            Some(Duration::from_millis(30)),
+            Some(Duration::from_millis(45)),
+        ],
+        "B's intervals are its own, untouched by A's exhaustion"
+    );
 }
