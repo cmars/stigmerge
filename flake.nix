@@ -19,17 +19,17 @@
         pkgs = import nixpkgs {
           inherit system overlays;
         };
-        craneLib = crane.mkLib pkgs;
+        rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
+        # Without this, crane builds with nixpkgs' rustc, not the pinned one.
+        craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
         arch = flake-utils.lib.system.system;
 
       in {
 
         devShells.default = pkgs.mkShell {
           buildInputs = (with pkgs; [
-            cargo
             cargo-watch
-            (rust-bin.stable."1.86.0".default.override { extensions = [ "rust-src" ]; })
-            rustfmt
+            (rustToolchain.override { extensions = [ "rust-src" ]; })
             rust-analyzer
             clang
             llvmPackages.llvm
@@ -51,8 +51,6 @@
           src = ./.;
 
           buildInputs = with pkgs; [
-            cargo
-            rust-bin.stable."1.86.0".default
             capnproto
             protobuf
             pkg-config
