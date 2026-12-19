@@ -22,6 +22,9 @@ pub struct StablePublicRecord {
     dht_rec: DHTRecordDescriptor,
     key: RecordKey,
     owner_keypair: Option<KeyPair>,
+    /// The record was created by this call rather than opened from a key
+    /// stored earlier, so nothing has been written to it yet.
+    created: bool,
 }
 
 impl std::fmt::Debug for StablePublicRecord {
@@ -75,6 +78,7 @@ impl StablePublicRecord {
                         .await?,
                     key: dht_key,
                     owner_keypair: Some(owner_keypair),
+                    created: false,
                 });
             }
             _ => {
@@ -105,6 +109,7 @@ impl StablePublicRecord {
             key: dht_rec.key(),
             dht_rec,
             owner_keypair: Some(dht_owner),
+            created: true,
         })
     }
 
@@ -124,6 +129,7 @@ impl StablePublicRecord {
             dht_rec,
             key: key.clone(),
             owner_keypair: None,
+            created: false,
         })
     }
 
@@ -525,18 +531,20 @@ impl StableHaveMap {
         index: &Index,
     ) -> Result<Self> {
         let db_key_id = index.payload().digest();
-        let subkeys = PieceMap::subkeys(index.payload().pieces().len());
+        let n_pieces = index.payload().pieces().len();
+        let subkeys = PieceMap::subkeys(n_pieces);
+        let record =
+            StablePublicRecord::new_local(conn, "stigmerge_have_map_dht", db_key_id, subkeys)
+                .await?;
+        // Peers cannot open a record that has never been written, and the
+        // share header refers them to this one. Start a new record with an
+        // all-clear map so the first sync publishes it.
+        let dirty = record.created;
         Ok(Self {
-            record: StablePublicRecord::new_local(
-                conn,
-                "stigmerge_have_map_dht",
-                db_key_id,
-                subkeys,
-            )
-            .await?,
-            piece_map: PieceMap::new(),
+            record,
+            piece_map: PieceMap::from(vec![0u8; PieceMap::capacity(n_pieces)]),
             subkeys,
-            dirty: false,
+            dirty,
         })
     }
 
@@ -598,10 +606,10 @@ impl StableHaveMap {
         &mut self,
         conn: &mut C,
     ) -> Result<()> {
-        if !self.dirty {
+        let piece_map_len = self.piece_map.as_ref().len();
+        if !self.dirty || piece_map_len == 0 {
             return Ok(());
         }
-        let piece_map_len = self.piece_map.as_ref().len();
         let max_subkey = piece_map_len / ValueData::MAX_LEN
             + if piece_map_len % ValueData::MAX_LEN > 0 {
                 1
@@ -618,5 +626,75 @@ impl StableHaveMap {
                 self.piece_map.as_ref(),
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use stigmerge_fileindex::{Indexer, PIECE_SIZE_BYTES};
+    use tempfile::TempDir;
+    use veilid_core::{RecordKey, ValueSubkey};
+    use veilnet::connection::testing::{
+        create_test_api, StubAPI, StubConnection, StubRoutingContext,
+    };
+
+    use crate::tests::temp_file;
+
+    use super::StableHaveMap;
+
+    type Write = (RecordKey, ValueSubkey, Vec<u8>);
+
+    #[tokio::test]
+    async fn new_have_map_is_published_before_any_piece_is_verified() {
+        let tf = temp_file(0xa5u8, PIECE_SIZE_BYTES + 1);
+        let index = Indexer::from_file(tf.path())
+            .await
+            .expect("indexer")
+            .index()
+            .await
+            .expect("index");
+
+        let temp_dir = TempDir::new().unwrap();
+        let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+        let mut routing_context = StubRoutingContext::new(StubAPI::new(veilid_api));
+        let writes: Arc<Mutex<Vec<Write>>> = Default::default();
+        {
+            let writes = writes.clone();
+            routing_context.set_dht_value = Arc::new(tokio::sync::Mutex::new(
+                move |key: RecordKey, subkey, data, _| {
+                    writes.lock().unwrap().push((key, subkey, data));
+                    Ok(None)
+                },
+            ));
+        }
+        let mut conn = StubConnection::new(routing_context);
+        conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+        let mut have_map = StableHaveMap::new_local(&mut conn, &index)
+            .await
+            .expect("have map");
+        have_map.sync(&mut conn).await.expect("sync");
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![(have_map.key().clone(), 0, vec![0u8])]
+        );
+
+        have_map.update_piece(1, true).await.expect("update piece");
+        have_map.sync(&mut conn).await.expect("sync");
+        assert_eq!(
+            writes.lock().unwrap().last(),
+            Some(&(have_map.key().clone(), 0, vec![0b10u8]))
+        );
+
+        // A record that was stored earlier may already be published, so
+        // reopening it must not overwrite it with an empty map.
+        let mut reopened = StableHaveMap::new_local(&mut conn, &index)
+            .await
+            .expect("reopen have map");
+        assert_eq!(reopened.key(), have_map.key());
+        reopened.sync(&mut conn).await.expect("sync");
+        assert_eq!(writes.lock().unwrap().len(), 2);
     }
 }

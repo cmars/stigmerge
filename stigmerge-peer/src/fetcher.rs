@@ -538,6 +538,9 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
                 block_index,
             })?;
         }
+        // Closing the queue lets idle fetchers finish once it drains; a
+        // fetcher waiting on an open, empty queue would never return.
+        drop(blocks_tx);
 
         // Five concurrent block fetchers
         let mut tasks = JoinSet::new();
@@ -556,7 +559,9 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
                             return Err(CancelError.into());
                         }
                         res = blocks_rx.recv_async() => {
-                            let block_fetch = res?;
+                            let Ok(block_fetch) = res else {
+                                return Ok(());
+                            };
                             match block_fetcher.fetch_block(remote_share.clone(), &block_fetch, true).await {
                                 Ok((piece_state, _)) => {
                                     piece_verifier.update_piece(piece_state).await?;
@@ -564,9 +569,6 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
                                 Err(err) => {
                                     return Err(err);
                                 }
-                            }
-                            if blocks_rx.is_empty() {
-                                return Ok(());
                             }
                         }
                     }
@@ -581,5 +583,163 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
             .into_iter()
             .find(|res| res.is_err())
             .unwrap_or(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::min;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use stigmerge_fileindex::{Index, Indexer, BLOCK_SIZE_BYTES, PIECE_SIZE_BYTES};
+    use tempfile::TempDir;
+    use tokio::sync::RwLock;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+    use veilid_core::{
+        BareOpaqueRecordKey, BareRecordKey, BareRouteId, RecordKey, RouteId, CRYPTO_KIND_VLD0,
+    };
+    use veilnet::connection::testing::{
+        create_test_api, StubAPI, StubConnection, StubRoutingContext,
+    };
+
+    use crate::piece_leases::{CompletionResult, LeaseManagerConfig, PieceLeaseManager};
+    use crate::piece_map::PieceMap;
+    use crate::piece_verifier::{PieceStatus, PieceStatusNotifier, PieceVerifier};
+    use crate::proto::{Decoder, Header, Request};
+    use crate::types::{LocalShareInfo, RemoteShareInfo};
+
+    use super::{FetchPool, FetchPoolParams};
+
+    fn record_key(fill: u8) -> RecordKey {
+        RecordKey::new(
+            CRYPTO_KIND_VLD0,
+            BareRecordKey::new(BareOpaqueRecordKey::new(&[fill; 32]), None),
+        )
+    }
+
+    #[tokio::test]
+    async fn fetch_lease_completes_piece_with_fewer_blocks_than_fetchers() {
+        // One full piece followed by a piece with a single block.
+        let payload: Vec<u8> = (0..PIECE_SIZE_BYTES + 1).map(|i| (i % 251) as u8).collect();
+        let seed_dir = TempDir::new().unwrap();
+        let seed_path = seed_dir.path().join("testfile");
+        std::fs::write(&seed_path, &payload).unwrap();
+        let seed_index = Indexer::from_file(&seed_path)
+            .await
+            .expect("indexer")
+            .index()
+            .await
+            .expect("index");
+        assert_eq!(seed_index.payload().pieces().len(), 2);
+        assert_eq!(seed_index.payload().pieces()[1].block_count(), 1);
+
+        let fetch_dir = TempDir::new().unwrap();
+        let want_index = Index::new(
+            fetch_dir.path().to_path_buf(),
+            seed_index.payload().clone(),
+            seed_index.files().clone(),
+        );
+
+        // The remote peer answers block requests from the seeded payload.
+        let api_dir = TempDir::new().unwrap();
+        let veilid_api = create_test_api(api_dir.path()).await.unwrap();
+        let mut routing_context = StubRoutingContext::new(StubAPI::new(veilid_api));
+        {
+            let payload = payload.clone();
+            routing_context.app_call =
+                Arc::new(tokio::sync::Mutex::new(move |_target, message: Vec<u8>| {
+                    let Request::BlockRequest(req) =
+                        Request::decode(&message).expect("decode request")
+                    else {
+                        panic!("unexpected request");
+                    };
+                    let start = req.piece as usize * PIECE_SIZE_BYTES
+                        + req.block as usize * BLOCK_SIZE_BYTES;
+                    let end = min(start + BLOCK_SIZE_BYTES, payload.len());
+                    Ok(payload[start..end].to_vec())
+                }));
+        }
+        let conn = StubConnection::new(routing_context);
+
+        let header = Header::new(
+            seed_index.payload().digest().try_into().unwrap(),
+            seed_index.payload().length(),
+            1,
+            b"",
+            None,
+            None,
+        );
+        let remote_key = record_key(0xbb);
+        let mut have_map = PieceMap::new();
+        have_map.set(0);
+        have_map.set(1);
+
+        let piece_verifier = PieceVerifier::new(Arc::new(RwLock::new(want_index.clone()))).await;
+        let (piece_notifier, piece_verified_rx) = PieceStatusNotifier::new();
+        piece_verifier.subscribe(Box::new(piece_notifier)).await;
+
+        let mut piece_lease_manager = PieceLeaseManager::new(LeaseManagerConfig::default());
+        piece_lease_manager.add_peer(&remote_key, &have_map).await;
+
+        let mut pool = FetchPool::new(FetchPoolParams {
+            conn,
+            local_share: LocalShareInfo {
+                key: record_key(0xaa),
+                header: header.clone(),
+                want_index,
+                want_index_digest: [0u8; 32],
+                root: fetch_dir.path().to_path_buf(),
+            },
+            remote_share: Arc::new(RemoteShareInfo {
+                key: remote_key.clone(),
+                header,
+                index: seed_index,
+                index_digest: [0u8; 32],
+                route_id: RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0xa5u8; 32])),
+                have_map,
+            }),
+            piece_verifier,
+            piece_lease_manager: piece_lease_manager.clone(),
+        });
+
+        // Fetch the short piece first: nothing else is left to cancel the
+        // pool, so the lease must finish on its own.
+        let cancel = CancellationToken::new();
+        for (piece_index, index_complete) in [(1usize, false), (0usize, true)] {
+            let mut wanted = PieceMap::new();
+            wanted.set(piece_index as u32);
+            piece_lease_manager.set_wanted_pieces(&wanted).await;
+            let lease = piece_lease_manager
+                .acquire_lease(&remote_key)
+                .await
+                .expect("acquire lease");
+            assert_eq!(lease.piece_index(), piece_index);
+
+            timeout(
+                Duration::from_secs(10),
+                pool.fetch_lease(&lease, cancel.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("fetching piece {piece_index} did not finish"))
+            .expect("fetch lease");
+
+            assert_eq!(
+                piece_verified_rx.try_iter().last(),
+                Some(PieceStatus::ValidPiece {
+                    file_index: 0,
+                    piece_index,
+                    index_complete,
+                })
+            );
+            piece_lease_manager
+                .release_piece(piece_index, CompletionResult::Success)
+                .await
+                .expect("release piece");
+        }
+
+        let fetched = std::fs::read(fetch_dir.path().join("testfile")).unwrap();
+        assert!(fetched == payload, "fetched file differs from seeded file");
     }
 }

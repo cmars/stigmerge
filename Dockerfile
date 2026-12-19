@@ -1,8 +1,8 @@
 FROM rust:1.95-slim-bookworm AS base
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq && apt-get install -y git ca-certificates build-essential pkg-config libssl-dev
-RUN cargo install sccache --version ^0.7
-RUN cargo install cargo-chef --version ^0.1
+RUN cargo install --locked sccache --version ^0.21
+RUN cargo install --locked cargo-chef --version ^0.1
 ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache
 
 FROM base AS planner

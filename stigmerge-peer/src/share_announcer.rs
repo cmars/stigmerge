@@ -8,7 +8,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, trace, warn};
-use veilid_core::{RouteId, Sequencing, Stability, VeilidRouteChange, VALID_CRYPTO_KINDS};
+use veilid_core::{
+    RouteBlob, RouteId, Sequencing, Stability, VeilidAPIError, VeilidRouteChange,
+    VALID_CRYPTO_KINDS,
+};
 use veilnet::{
     connection::{RoutingContext, UpdateHandler, API},
     Connection,
@@ -20,7 +23,7 @@ use crate::{
     record::{StableHaveMap, StablePeersRecord, StableShareRecord},
     retry::Retry,
     types::LocalShareInfo,
-    CancelError, Result,
+    CancelError, Error, Result,
 };
 
 pub struct ShareAnnouncer<C: Connection> {
@@ -41,7 +44,9 @@ impl<C: Connection + Send + Sync + 'static> ShareAnnouncer<C> {
         let cancel = cancel.child_token();
         let (dead_routes_handler, route_change_rx) = DeadRoutesHandler::new(cancel.clone());
         conn.add_update_handler(Box::new(dead_routes_handler));
-        let share_announce = Arc::new(Mutex::new(ShareAnnounce::new(&mut conn, index).await?));
+        let share_announce = Arc::new(Mutex::new(
+            ShareAnnounce::new_with_retry(&cancel, &retry, &mut conn, index).await?,
+        ));
         Ok(Self {
             cancel,
             retry,
@@ -110,25 +115,26 @@ pub struct ShareAnnounce {
 impl ShareAnnounce {
     pub async fn new<C: Connection + Send + Sync + 'static>(
         conn: &mut C,
+        index: Index,
+    ) -> Result<ShareAnnounce> {
+        Self::new_with_retry(&CancellationToken::new(), &Retry::default(), conn, index).await
+    }
+
+    async fn new_with_retry<C: Connection + Send + Sync + 'static>(
+        cancel: &CancellationToken,
+        retry: &Retry,
+        conn: &mut C,
         mut index: Index,
     ) -> Result<ShareAnnounce> {
         let index_digest = index.digest()?;
 
         // Establish and open peer & share records. These block on Veilid network attachment.
         let mut peers_record = StablePeersRecord::new_local(conn, &index).await?;
-        let have_record = StableHaveMap::new_local(conn, &index).await?;
+        let mut have_record = StableHaveMap::new_local(conn, &index).await?;
         let mut share_record = StableShareRecord::new_local(conn, &index).await?;
 
         let (mut header, route_id) = {
-            let routing_context = conn.routing_context();
-            let route_blob = routing_context
-                .api()
-                .new_custom_private_route(
-                    &VALID_CRYPTO_KINDS,
-                    Stability::LowLatency,
-                    Sequencing::PreferUnordered,
-                )
-                .await?;
+            let route_blob = new_private_route(cancel, retry, conn).await?;
             let index_bytes = index.encode()?;
             (
                 Header::from_index(&index, index_bytes.as_slice(), route_blob.blob.as_slice()),
@@ -151,6 +157,10 @@ impl ShareAnnounce {
 
         share_record.write_header(conn, &header).await?;
         share_record.write_index(conn, &index).await?;
+
+        // Peers resolving this share read the have map the header refers
+        // to, so a newly created one has to be published along with it.
+        have_record.sync(conn).await?;
 
         Ok(ShareAnnounce {
             index,
@@ -208,6 +218,37 @@ impl ShareAnnounce {
     }
 }
 
+/// Allocate the private route that peers use to reach this share.
+///
+/// Veilid tests each new route and answers `TryAgain` when it cannot build one
+/// yet or the test fails, which is common in the first seconds after attaching.
+async fn new_private_route<C: Connection + Send + Sync + 'static>(
+    cancel: &CancellationToken,
+    retry: &Retry,
+    conn: &C,
+) -> Result<RouteBlob> {
+    let mut route_blob = None;
+    backoff_retry!(cancel, retry, {
+        let routing_context = conn.routing_context();
+        let res = routing_context
+            .api()
+            .new_custom_private_route(
+                &VALID_CRYPTO_KINDS,
+                Stability::LowLatency,
+                Sequencing::PreferUnordered,
+            )
+            .await;
+        route_blob = Some(res.map_err(|err| match err {
+            VeilidAPIError::TryAgain { .. } => {
+                warn!(?err, "allocate private route");
+                backoff::Error::transient(Error::from(err))
+            }
+            _ => backoff::Error::permanent(Error::from(err)),
+        })?);
+    })?;
+    route_blob.ok_or_else(|| Error::msg("private route was not allocated"))
+}
+
 struct DeadRoutesHandler {
     cancel: CancellationToken,
     dead_routes_tx: flume::Sender<Vec<RouteId>>,
@@ -243,20 +284,53 @@ impl UpdateHandler for DeadRoutesHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
 
+    use backoff::ExponentialBackoffBuilder;
     use stigmerge_fileindex::{FileSpec, Indexer, PayloadPiece};
     use tempfile::TempDir;
-    use veilid_core::{BareRouteId, RecordKey, RouteBlob, RouteId, CRYPTO_KIND_VLD0};
+    use tokio_util::sync::CancellationToken;
+    use veilid_core::{
+        BareRouteId, RecordKey, RouteBlob, RouteId, VeilidAPIError, CRYPTO_KIND_VLD0,
+    };
     use veilnet::connection::testing::{
         create_test_api, StubAPI, StubConnection, StubRoutingContext,
     };
 
     use crate::{
         proto::{Decoder, Header},
+        retry::Retry,
         share_announcer::ShareAnnounce,
         tests::temp_file,
     };
+
+    fn fast_retry() -> Retry {
+        Retry(Arc::new(tokio::sync::Mutex::new(
+            ExponentialBackoffBuilder::new()
+                .with_initial_interval(Duration::from_millis(1))
+                .with_max_interval(Duration::from_millis(5))
+                .build(),
+        )))
+    }
+
+    fn stub_conn(api: StubAPI) -> StubConnection {
+        let mut routing_context = StubRoutingContext::new(api);
+        routing_context.set_dht_value = Arc::new(tokio::sync::Mutex::new(
+            |_key: RecordKey, _subkey, _data, _| Ok(None),
+        ));
+        routing_context.get_dht_value = Arc::new(tokio::sync::Mutex::new(
+            |_key: RecordKey, _subkey, _force_refresh| Ok(None),
+        ));
+        let mut conn = StubConnection::new(routing_context);
+        conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+        conn
+    }
 
     #[tokio::test]
     async fn test_announce() {
@@ -304,11 +378,19 @@ mod tests {
             .expect("announce");
 
         let set_dht_key_calls = set_dht_key_calls.lock().unwrap();
-        assert_eq!(set_dht_key_calls.len(), 2);
+        assert_eq!(set_dht_key_calls.len(), 3);
 
         assert_eq!(&set_dht_key_calls[0].0, announce.share_record.share_key());
         let announced_header = Header::decode(set_dht_key_calls[0].2.as_slice()).unwrap();
         assert_eq!(announced_header.route_data(), b"route data".as_slice());
+
+        // The have map the header refers to is published too, with no pieces
+        // yet, so that peers can resolve this share right away.
+        let have_map_ref = announced_header.have_map().expect("have map ref");
+        assert_eq!(
+            set_dht_key_calls[2],
+            (have_map_ref.key().clone(), 0, vec![0u8])
+        );
 
         let (payload_pieces, file_specs) =
             <(Vec<PayloadPiece>, Vec<FileSpec>)>::decode(set_dht_key_calls[1].2.as_slice())
@@ -419,5 +501,116 @@ mod tests {
             updated_header.route_data(),
             b"updated route data".as_slice()
         );
+    }
+
+    #[tokio::test]
+    async fn test_announce_retries_route_allocation() {
+        let tf = temp_file(0xa5u8, 65536);
+        let indexer = Indexer::from_file(std::env::temp_dir().join(tf.path()).as_path())
+            .await
+            .expect("indexer");
+        let index = indexer.index().await.expect("index");
+
+        let temp_dir = TempDir::new().unwrap();
+        let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+        let mut api = StubAPI::new(veilid_api);
+
+        // Fail the first two allocations the way Veilid does for an untestable route
+        let route_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let route_calls = route_calls.clone();
+            api.new_custom_private_route = Arc::new(tokio::sync::Mutex::new(move |_, _, _| {
+                if route_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    return Err(VeilidAPIError::TryAgain {
+                        message: "allocated route failed to test".to_string(),
+                    });
+                }
+                Ok(RouteBlob {
+                    route_id: RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0xa5u8; 32])),
+                    blob: b"route data".to_vec(),
+                })
+            }));
+        }
+        let mut conn = stub_conn(api);
+
+        let announce = ShareAnnounce::new_with_retry(
+            &CancellationToken::new(),
+            &fast_retry(),
+            &mut conn,
+            index,
+        )
+        .await
+        .expect("announce");
+
+        assert_eq!(route_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            announce.route_id,
+            RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0xa5u8; 32]))
+        );
+        assert_eq!(announce.header.route_data(), b"route data".as_slice());
+    }
+
+    #[tokio::test]
+    async fn test_announce_does_not_retry_permanent_route_error() {
+        let tf = temp_file(0xa5u8, 65536);
+        let indexer = Indexer::from_file(std::env::temp_dir().join(tf.path()).as_path())
+            .await
+            .expect("indexer");
+        let index = indexer.index().await.expect("index");
+
+        let temp_dir = TempDir::new().unwrap();
+        let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+        let mut api = StubAPI::new(veilid_api);
+
+        let route_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let route_calls = route_calls.clone();
+            api.new_custom_private_route = Arc::new(tokio::sync::Mutex::new(move |_, _, _| {
+                route_calls.fetch_add(1, Ordering::SeqCst);
+                Err(VeilidAPIError::Internal {
+                    message: "route allocation is broken".to_string(),
+                })
+            }));
+        }
+        let mut conn = stub_conn(api);
+
+        let res = ShareAnnounce::new_with_retry(
+            &CancellationToken::new(),
+            &fast_retry(),
+            &mut conn,
+            index,
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert_eq!(route_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_announce_route_retry_stops_on_cancel() {
+        let tf = temp_file(0xa5u8, 65536);
+        let indexer = Indexer::from_file(std::env::temp_dir().join(tf.path()).as_path())
+            .await
+            .expect("indexer");
+        let index = indexer.index().await.expect("index");
+
+        let temp_dir = TempDir::new().unwrap();
+        let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+        let mut api = StubAPI::new(veilid_api);
+        api.new_custom_private_route = Arc::new(tokio::sync::Mutex::new(|_, _, _| {
+            Err(VeilidAPIError::TryAgain {
+                message: "allocated route failed to test".to_string(),
+            })
+        }));
+        let mut conn = stub_conn(api);
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = ShareAnnounce::new_with_retry(&cancel, &fast_retry(), &mut conn, index)
+            .await
+            .err()
+            .expect("cancelled");
+
+        assert!(crate::is_cancelled(&err));
     }
 }

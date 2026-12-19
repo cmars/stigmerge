@@ -38,12 +38,15 @@ impl App {
     }
 
     pub async fn run(&mut self) -> Result<()> {
-        self.multi_progress
-            .println(format!("🐝 stigmerge {}", env!("CARGO_PKG_VERSION")))?;
+        let banner = format!("🐝 stigmerge {}", env!("CARGO_PKG_VERSION"));
 
         if self.cli.version() {
+            // MultiProgress::println prints nothing unless it is drawing
+            // progress bars on a terminal.
+            println!("{banner}");
             return Ok(());
         }
+        self.multi_progress.println(banner)?;
 
         if self.cli.no_ui() {
             initialize_stdout_logging()
@@ -83,8 +86,11 @@ impl App {
             return Ok(());
         }
 
-        let res = self.run_with_connection(cancel, conn.clone()).await;
+        let res = self.run_with_connection(cancel.clone(), conn.clone()).await;
         trace!(?res, "run_with_connection completed");
+        // The ctrl-c handler closes the connection once cancelled. A startup error
+        // returns without cancelling, so without this the await below never finishes.
+        cancel.cancel();
         if let Err(err) = ctrl_c_handler.await {
             warn!(?err);
         }
