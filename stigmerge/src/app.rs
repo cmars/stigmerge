@@ -83,8 +83,11 @@ impl App {
             return Ok(());
         }
 
-        let res = self.run_with_connection(cancel, conn.clone()).await;
+        let res = self.run_with_connection(cancel.clone(), conn.clone()).await;
         trace!(?res, "run_with_connection completed");
+        // The ctrl-c handler closes the connection once cancelled. A startup error
+        // returns without cancelling, so without this the await below never finishes.
+        cancel.cancel();
         if let Err(err) = ctrl_c_handler.await {
             warn!(?err);
         }
