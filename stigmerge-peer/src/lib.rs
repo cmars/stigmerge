@@ -23,7 +23,8 @@ pub mod seeder;
 pub mod veilid_config;
 
 pub use error::{
-    classify, is_cancelled, is_lagged, is_unrecoverable, CancelError, Error, Failure, Result,
+    classify, index_digest_mismatch, is_cancelled, is_lagged, is_unrecoverable, CancelError, Error,
+    Failure, Result,
 };
 pub use retry::Retry;
 use veilnet::{connection::veilid, Connection};

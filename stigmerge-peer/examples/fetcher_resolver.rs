@@ -67,7 +67,7 @@ async fn main() -> std::result::Result<(), Error> {
     // Set up share resolver
     let (dead_routes_handler, dead_routes_rx) = dead_routes_update_handler(cancel.child_token());
     veilnet::Connection::add_update_handler(&conn, dead_routes_handler);
-    let share_resolver = ShareResolver::new_task(conn.clone(), &download_dir);
+    let share_resolver = ShareResolver::new_task(conn.clone(), &download_dir, [0u8; 32]);
     let resolver_task = share_resolver.task_future(
         cancel.clone(),
         retry.clone(),

@@ -10,6 +10,7 @@ use veilnet::{
 };
 
 use crate::{
+    index_digest_mismatch,
     proto::{self, AdvertisePeerRequest, Decoder, Encoder, PeerInfo, Request},
     record::{StablePeersRecord, StableShareRecord},
     share_resolver::{ShareNotifier, ShareResolver},
@@ -148,7 +149,19 @@ impl<C: Connection + Send + Sync + 'static> PeerGossipInner<C> {
             .cloned()
             .collect();
         for known_peer in peers.iter() {
-            let remote_share = self.share_resolver.add_share(known_peer).await?;
+            // The resolver gates on the wanted index digest: a known peer
+            // offering different content is not advertised to.
+            let remote_share = match self.share_resolver.add_share(known_peer).await {
+                Ok(remote_share) => remote_share,
+                Err(err) if index_digest_mismatch(&err).is_some() => {
+                    trace!(
+                        ?known_peer,
+                        "skipping known peer with a different index digest"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let key = self.share.key.clone();
 
             // Don't advertise the same peer to the same target too often
@@ -222,15 +235,24 @@ impl<C: Connection + Send + Sync + 'static> PeerGossipInner<C> {
             return Ok(());
         }
         if !self.peers_record.has_peer(key) {
-            let remote_share = self.share_resolver.add_share(key).await?;
-            if remote_share.index_digest != self.share.want_index_digest {
-                warn!(
-                    ?key,
-                    want_index_digest = ?self.share.want_index_digest,
-                    remote_index_digest = ?remote_share.index_digest,
-                    "rejected peer, index does not match local share",
-                );
-            }
+            // The resolver gates on the wanted index digest: a share offering
+            // different content is rejected here instead of being recorded as a
+            // peer and chased.
+            let remote_share = match self.share_resolver.add_share(key).await {
+                Ok(remote_share) => remote_share,
+                Err(err) => match index_digest_mismatch(&err) {
+                    Some(mismatch) => {
+                        warn!(
+                            ?key,
+                            want_index_digest = ?self.share.want_index_digest,
+                            remote_index_digest = ?mismatch.got,
+                            "rejected peer, index does not match local share",
+                        );
+                        return Ok(());
+                    }
+                    None => return Err(err),
+                },
+            };
             self.peers_record.update_peer(&mut self.conn, key).await?;
             if let Err(err) = self
                 .request_advertise_peer(&remote_share.route_id, &self.share.key.clone())
@@ -242,11 +264,15 @@ impl<C: Connection + Send + Sync + 'static> PeerGossipInner<C> {
                 if peer.key() == &self.share.key {
                     continue;
                 }
-                let remote_share_info = self.share_resolver.add_share(peer.key()).await?;
-                if remote_share_info.index_digest != self.share.want_index_digest {
-                    self.share_resolver
-                        .remove_share(&remote_share_info.key)
-                        .await?;
+                // The resolver gates on the wanted index digest: a peer
+                // offering different content is skipped instead of resolved,
+                // recorded, and watched.
+                if let Err(err) = self.share_resolver.add_share(peer.key()).await {
+                    if index_digest_mismatch(&err).is_some() {
+                        trace!(peer_key = ?peer.key(), "skipping peer with a different index digest");
+                        continue;
+                    }
+                    return Err(err);
                 }
             }
         }

@@ -15,7 +15,7 @@ use veilnet::{
 
 use crate::{
     content_addressable::ContentAddressable,
-    error::CancelError,
+    error::{CancelError, IndexDigestMismatch},
     record::{StableHaveMap, StableShareRecord},
     types::RemoteShareInfo,
     Error, Result, Retry,
@@ -52,8 +52,16 @@ impl<C: Connection + Send + Sync + 'static> ShareResolver<C> {
     /// [`dead_routes_update_handler`] and registered on the connection once
     /// by `Share::start`; restarting the resolver task reuses the same
     /// channel, so restarts never stack update handlers.
-    pub fn new_task(conn: C, root: &Path) -> Self {
-        let inner = Arc::new(Mutex::new(ShareResolverInner::new(conn, root)));
+    ///
+    /// `want_index_digest` is the index digest of the content this node wants:
+    /// resolving a share whose index digest differs aborts before its have map
+    /// is read or watched. `[0u8; 32]` means no wanted digest: accept any share.
+    pub fn new_task(conn: C, root: &Path, want_index_digest: [u8; 32]) -> Self {
+        let inner = Arc::new(Mutex::new(ShareResolverInner::new(
+            conn,
+            root,
+            want_index_digest,
+        )));
         Self { inner }
     }
 
@@ -83,6 +91,10 @@ impl<C: Connection + Send + Sync + 'static> ShareResolver<C> {
         self.inner.lock().await.add_share_handler(handler).await
     }
 
+    /// Resolve a remote share and watch it. A share whose index digest differs
+    /// from the resolver's wanted digest aborts with an index-digest-mismatch
+    /// error (detected with [`index_digest_mismatch`](crate::index_digest_mismatch))
+    /// before its have map is read or watched.
     #[instrument(skip(self), err)]
     pub async fn add_share(&self, key: &RecordKey) -> Result<RemoteShareInfo> {
         let share_info = self.inner.lock().await.resolve_and_watch(key).await?;
@@ -134,15 +146,19 @@ impl<C: Connection + Send + Sync + 'static> ShareResolver<C> {
 struct ShareResolverInner<C: Connection> {
     conn: C,
     root: PathBuf,
+    /// The index digest of the content this node wants; `[0u8; 32]` accepts any
+    /// share.
+    want_index_digest: [u8; 32],
     remote_shares: HashMap<RouteId, RemoteShareInfo>,
     handlers: HandlerChain,
 }
 
 impl<C: Connection + Send + Sync + 'static> ShareResolverInner<C> {
-    fn new(conn: C, root: &Path) -> Self {
+    fn new(conn: C, root: &Path, want_index_digest: [u8; 32]) -> Self {
         Self {
             conn,
             root: root.to_path_buf(),
+            want_index_digest,
             remote_shares: HashMap::new(),
             handlers: HandlerChain::default(),
         }
@@ -169,6 +185,18 @@ impl<C: Connection + Send + Sync + 'static> ShareResolverInner<C> {
                 .await?;
         let index_digest = index.digest()?;
         trace!(?key, index_digest = hex::encode(index_digest), "read index");
+
+        // The index digest only exists once the share resolves, so this is the
+        // earliest point the gate can run: abort before reading the have map or
+        // watching the share, so a share offering different content is never
+        // recorded, watched, or notified.
+        let want = self.want_index_digest;
+        if want != [0u8; 32] && want != index_digest {
+            return Err(Error::new(IndexDigestMismatch {
+                want,
+                got: index_digest,
+            }));
+        }
 
         let have_map = match header.have_map() {
             Some(have_map_ref) => {
@@ -379,6 +407,7 @@ mod tests {
     };
 
     use crate::{
+        content_addressable::ContentAddressable,
         proto::{Encoder, HaveMapRef, Header, PeerMapRef},
         retry::Retry,
         share_resolver::{dead_routes_update_handler, ShareResolver},
@@ -440,7 +469,7 @@ mod tests {
         let indexer = Indexer::from_file(std::env::temp_dir().join(tf.path()).as_path())
             .await
             .expect("indexer");
-        let index = indexer.index().await.expect("index");
+        let mut index = indexer.index().await.expect("index");
         // Create a connection with mock behavior
         let temp_dir = TempDir::new().unwrap();
         let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
@@ -494,7 +523,8 @@ mod tests {
         let (dead_routes_handler, dead_routes_rx) =
             dead_routes_update_handler(cancel.child_token());
         veilnet::Connection::add_update_handler(&conn, dead_routes_handler);
-        let resolver = ShareResolver::new_task(conn, index.root());
+        let index_digest = index.digest().expect("index digest");
+        let resolver = ShareResolver::new_task(conn, index.root(), index_digest);
         let resolver_task = resolver.task_future(cancel.clone(), retry, Arc::new(dead_routes_rx));
 
         // Test adding a share - this should resolve to index
@@ -548,7 +578,7 @@ mod tests {
         let indexer = Indexer::from_file(std::env::temp_dir().join(tf.path()).as_path())
             .await
             .expect("indexer");
-        let index = indexer.index().await.expect("index");
+        let mut index = indexer.index().await.expect("index");
 
         let fake_peer_map_key =
             RecordKey::from_str("VLD0:hIfQGdXUq-oO5wwzODJukR7zOGwpNznKYaFoh6uTp2A").expect("key");
@@ -595,7 +625,8 @@ mod tests {
         let (dead_routes_handler, dead_routes_rx) =
             dead_routes_update_handler(cancel.child_token());
         veilnet::Connection::add_update_handler(&conn, dead_routes_handler);
-        let resolver = ShareResolver::new_task(conn, index.root());
+        let index_digest = index.digest().expect("index digest");
+        let resolver = ShareResolver::new_task(conn, index.root(), index_digest);
         let resolver_task = resolver.task_future(cancel.clone(), retry, Arc::new(dead_routes_rx));
 
         // Test adding a share - this should resolve to header with peer_map and have_map

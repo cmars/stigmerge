@@ -21,7 +21,9 @@ pub(crate) async fn share_info<C: Connection + Clone + Send + Sync + 'static>(
     let retry = Retry::default();
     let (dead_routes_handler, dead_routes_rx) = dead_routes_update_handler(cancel.child_token());
     conn.add_update_handler(dead_routes_handler);
-    let share_resolver = ShareResolver::new_task(conn.clone(), path);
+    // The info command reports whatever share the key names: no wanted index
+    // digest, so the resolver accepts any share.
+    let share_resolver = ShareResolver::new_task(conn.clone(), path, [0u8; 32]);
     let resolver_task =
         share_resolver.task_future(cancel.child_token(), retry, Arc::new(dead_routes_rx));
     let remote_share = share_resolver.add_share(&share_key.parse()?).await?;

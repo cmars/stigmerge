@@ -7,7 +7,7 @@ use path_absolutize::Absolutize;
 use stigmerge_fileindex::{Indexer, Progress};
 use stigmerge_peer::{
     content_addressable::ContentAddressable,
-    fetcher,
+    fetcher, index_digest_mismatch,
     peer_gossip::{self, PeerGossip},
     piece_verifier,
     proto::Digest,
@@ -160,30 +160,6 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
         // failures advance only its own interval, and its exhausted path resets
         // only its own window.
 
-        // Set up share resolver: register its dead-routes update handler once
-        // on the connection, then spawn the supervised task through a factory
-        // the supervisor can re-invoke. Restarts reuse the same handler and
-        // channel, so they never stack update handlers on the connection.
-        let resolver_handler_token = cancel.child_token();
-        let (dead_routes_handler, dead_routes_rx) =
-            share_resolver::dead_routes_update_handler(resolver_handler_token.clone());
-        self.conn.add_update_handler(dead_routes_handler);
-        let dead_routes_rx = Arc::new(dead_routes_rx);
-        let share_resolver = share_resolver::ShareResolver::new_task(self.conn.clone(), &root);
-        let resolver_handle = share_resolver.clone();
-        self.spawn_supervised(
-            "share_resolver",
-            Arc::new(move || {
-                let resolver = resolver_handle.clone();
-                let dead_routes_rx = dead_routes_rx.clone();
-                resolver.task_future(
-                    resolver_handler_token.clone(),
-                    Retry::default(),
-                    dead_routes_rx,
-                )
-            }),
-        );
-
         // Resolve or create index based on mode
         let mut want_index = None;
         let mut remote_shares = vec![];
@@ -272,7 +248,32 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                 want_index.get_or_insert(index);
             }
         };
-        let index = want_index.ok_or(Error::msg("failed to resolve index"))?;
+        let mut index = want_index.ok_or(Error::msg("failed to resolve index"))?;
+
+        // Set up share resolver: register its dead-routes update handler once
+        // on the connection, then spawn the supervised task through a factory
+        // the supervisor can re-invoke. Restarts reuse the same handler and
+        // channel, so they never stack update handlers on the connection.
+        let resolver_handler_token = cancel.child_token();
+        let (dead_routes_handler, dead_routes_rx) =
+            share_resolver::dead_routes_update_handler(resolver_handler_token.clone());
+        self.conn.add_update_handler(dead_routes_handler);
+        let dead_routes_rx = Arc::new(dead_routes_rx);
+        let share_resolver =
+            share_resolver::ShareResolver::new_task(self.conn.clone(), &root, index.digest()?);
+        let resolver_handle = share_resolver.clone();
+        self.spawn_supervised(
+            "share_resolver",
+            Arc::new(move || {
+                let resolver = resolver_handle.clone();
+                let dead_routes_rx = dead_routes_rx.clone();
+                resolver.task_future(
+                    resolver_handler_token.clone(),
+                    Retry::default(),
+                    dead_routes_rx,
+                )
+            }),
+        );
 
         // For seeding, announce our own share. The dead-routes update handler
         // is registered once on the connection; the supervised task is spawned
@@ -416,7 +417,20 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
 
                 // Add any remote shares we resolved
                 for share_key in self.mode.share_keys() {
-                    share_resolver.add_share(share_key).await?;
+                    // A bootstrap share whose index digest differs is tolerated,
+                    // like the mismatched bootstrap shares resolved above: the
+                    // resolver rejects it, but the node still starts.
+                    if let Err(err) = share_resolver.add_share(share_key).await {
+                        if let Some(mismatch) = index_digest_mismatch(&err) {
+                            warn!(
+                                "remote share does not match wanted index digest: expected {}, got {}",
+                                hex::encode(&mismatch.want[..]),
+                                hex::encode(&mismatch.got[..])
+                            );
+                            continue;
+                        }
+                        return Err(err);
+                    }
                 }
 
                 self.tasks.spawn(Self::send_fetch_progress(

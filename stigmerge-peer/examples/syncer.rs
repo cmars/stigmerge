@@ -92,7 +92,7 @@ async fn main() -> std::result::Result<(), Error> {
     let (resolver_dead_routes_handler, resolver_dead_routes_rx) =
         resolver_dead_routes_handler(cancel.child_token());
     veilnet::Connection::add_update_handler(&conn, resolver_dead_routes_handler);
-    let share_resolver = ShareResolver::new_task(conn.clone(), &root);
+    let share_resolver = ShareResolver::new_task(conn.clone(), &root, [0u8; 32]);
     let resolver_task = share_resolver.task_future(
         cancel.clone(),
         retry.clone(),

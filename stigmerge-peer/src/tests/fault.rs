@@ -9,7 +9,8 @@ use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use veilid_core::{
-    BareRecordKey, OperationId, RecordKey, VeilidAPIError, VeilidAppCall, CRYPTO_KIND_VLD0,
+    BareRecordKey, BareRouteId, OperationId, RecordKey, RouteId, VeilidAPIError, VeilidAppCall,
+    CRYPTO_KIND_VLD0,
 };
 use veilnet::connection::{
     testing::{create_test_api, StubAPI, StubConnection, StubRoutingContext},
@@ -18,13 +19,15 @@ use veilnet::connection::{
 
 use crate::{
     content_addressable::ContentAddressable,
-    is_cancelled,
+    index_digest_mismatch, is_cancelled,
+    peer_gossip::{advertise_peer_handler, PeerGossip},
     piece_leases::{LeaseManagerConfig, PieceLeaseManager},
     piece_map::PieceMap,
     piece_verifier::PieceVerifier,
     proto::{self, Encoder, Header},
     seeder::{block_request_handler, Seeder},
-    tests::temp_file,
+    share_resolver::{ShareNotifier, ShareResolver},
+    tests::{stub_share_reads, temp_file},
     types::{LocalShareInfo, PieceState},
     Retry,
 };
@@ -565,4 +568,164 @@ async fn test_stranded_lease_reclaimed() {
     assert_eq!(reclaimed.piece_index(), 0);
     assert_eq!(manager.active_leases_count().await, 1);
     assert_eq!(manager.wanted_pieces_count().await, 0);
+}
+
+/// The gossip digest gate runs after resolution: the index digest only exists
+/// once the share resolves, so the enforceable point is post-resolution. An
+/// advertised share key whose index digest differs from the one we want must be
+/// rejected — the resolver aborts before reading that share's have map or
+/// watching it, and the peer is not chased.
+#[tokio::test]
+async fn test_index_digest_mismatch_rejects_peer() {
+    // Two different contents: the digest we want is not the digest advertised.
+    let wanted_file = temp_file(0xa5u8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS);
+    let advertised_file = temp_file(0x5au8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS);
+    let mut wanted_index = Indexer::from_file(wanted_file.path())
+        .await
+        .expect("indexer")
+        .index()
+        .await
+        .expect("index");
+    let mut advertised_index = Indexer::from_file(advertised_file.path())
+        .await
+        .expect("indexer")
+        .index()
+        .await
+        .expect("index");
+    let want_index_digest = wanted_index.digest().expect("index digest");
+    let advertised_index_digest = advertised_index.digest().expect("index digest");
+    assert_ne!(
+        want_index_digest, advertised_index_digest,
+        "the fixture must advertise different content"
+    );
+
+    // A stub connection serving the advertised share's DHT values locally and
+    // recording every read, watch, and app message.
+    let temp_dir = TempDir::new().unwrap();
+    let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+    let real_rc = veilid_api.routing_context().unwrap();
+    let mut api = StubAPI::new(veilid_api);
+    api.import_remote_private_route = Arc::new(std::sync::Mutex::new(|_route_data| {
+        Ok(RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0u8; 32])))
+    }));
+    let mut rc = StubRoutingContext::new(api);
+
+    let get_dht_calls: Arc<std::sync::Mutex<Vec<(RecordKey, u32)>>> =
+        Arc::new(std::sync::Mutex::new(vec![]));
+    let (advertised_key, have_map_key) = stub_share_reads(
+        real_rc,
+        &mut rc,
+        &advertised_index,
+        None,
+        get_dht_calls.clone(),
+    )
+    .await;
+
+    let watch_calls: Arc<std::sync::Mutex<Vec<RecordKey>>> =
+        Arc::new(std::sync::Mutex::new(vec![]));
+    {
+        let watch_calls = watch_calls.clone();
+        rc.watch_dht_values = Arc::new(tokio::sync::Mutex::new(move |key: RecordKey, _, _, _| {
+            watch_calls.lock().unwrap().push(key);
+            Ok(true)
+        }));
+    }
+    let app_messages: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(vec![]));
+    {
+        let app_messages = app_messages.clone();
+        rc.app_message = Arc::new(tokio::sync::Mutex::new(move |_target, message| {
+            app_messages.lock().unwrap().push(message);
+            Ok(())
+        }));
+    }
+    let mut conn = StubConnection::new(rc);
+    conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+    // The gated resolver: it wants the local content's index digest.
+    let resolver = ShareResolver::new_task(
+        conn.clone(),
+        wanted_file.path().parent().unwrap(),
+        want_index_digest,
+    );
+    let (share_notifier, remote_share_rx) = ShareNotifier::new("fault_test");
+    resolver.subscribe(Box::new(share_notifier)).await;
+
+    // The advertised share resolves to different content: resolution aborts
+    // before its have map is read or it is watched, and no share is notified.
+    let err = resolver
+        .add_share(&advertised_key)
+        .await
+        .expect_err("a share with a different index digest must be rejected");
+    assert!(
+        index_digest_mismatch(&err).is_some(),
+        "expected an index digest mismatch, got: {err:?}"
+    );
+    assert!(
+        !get_dht_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| key == &have_map_key),
+        "the resolver must not read the have map of a mismatched share"
+    );
+    assert!(
+        watch_calls.lock().unwrap().is_empty(),
+        "the resolver must not watch a mismatched share"
+    );
+    assert!(
+        remote_share_rx.try_recv().is_err(),
+        "a mismatched share must not be notified"
+    );
+
+    // Control: the same share resolves when no index digest is wanted, which
+    // proves the abort above is the gate and not an unreadable fixture.
+    let ungated = ShareResolver::new_task(
+        conn.clone(),
+        wanted_file.path().parent().unwrap(),
+        [0u8; 32],
+    );
+    let remote_share = ungated
+        .add_share(&advertised_key)
+        .await
+        .expect("an ungated resolver accepts any share");
+    assert_eq!(remote_share.index_digest, advertised_index_digest);
+    assert!(
+        get_dht_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| key == &have_map_key),
+        "the ungated resolver reads the have map"
+    );
+    assert_eq!(
+        watch_calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&advertised_key)
+    );
+
+    // The peer is rejected, not chased: no app message is sent for it.
+    let local_share = LocalShareInfo {
+        key: RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default()),
+        header: Header::new([0xab; 32], 42, 1, [0xcd; 99].as_slice(), None, None),
+        want_index: wanted_index.clone(),
+        want_index_digest,
+        root: wanted_file.path().parent().unwrap().to_path_buf(),
+    };
+    let (_advertise_peer_handler, advertise_peer_rx) = advertise_peer_handler();
+    let peer_gossip = PeerGossip::new(
+        conn.clone(),
+        local_share,
+        resolver,
+        Arc::new(advertise_peer_rx),
+    )
+    .await
+    .expect("peer gossip");
+    let route_id = RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0u8; 32]));
+    peer_gossip
+        .advertise_peer(&advertised_key, &route_id)
+        .await
+        .expect("rejecting a mismatched peer is not a failure");
+    assert!(
+        app_messages.lock().unwrap().is_empty(),
+        "a peer offering different content must not be chased"
+    );
 }
