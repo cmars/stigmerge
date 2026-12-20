@@ -79,7 +79,11 @@ pub fn last_log_line(log_path: &Path) -> Option<String> {
 /// Whether app progress observed at `last_progress` still counts as recent at
 /// `now`: progress within `threshold` means the app is working, silence longer
 /// than `threshold` means it has stopped.
-pub fn progress_is_recent(last_progress: Option<Instant>, now: Instant, threshold: Duration) -> bool {
+pub fn progress_is_recent(
+    last_progress: Option<Instant>,
+    now: Instant,
+    threshold: Duration,
+) -> bool {
     match last_progress {
         None => false,
         Some(last) => now.saturating_duration_since(last) < threshold,
@@ -146,7 +150,10 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         assert_eq!(read_state_file(dir.path(), "share_key"), None);
         std::fs::write(dir.path().join("share_key"), "key123\n").unwrap();
-        assert_eq!(read_state_file(dir.path(), "share_key").as_deref(), Some("key123"));
+        assert_eq!(
+            read_state_file(dir.path(), "share_key").as_deref(),
+            Some("key123")
+        );
         // An empty state file reads as absent, like the scripts' `[ -n ]` check.
         std::fs::write(dir.path().join("share_key"), "").unwrap();
         assert_eq!(read_state_file(dir.path(), "share_key"), None);
@@ -162,7 +169,10 @@ mod tests {
         std::fs::write(dir.path().join("index_digest"), "digest").unwrap();
         let mut names = state_file_names(dir.path());
         names.sort();
-        assert_eq!(names, vec!["index_digest".to_owned(), "share_key".to_owned()]);
+        assert_eq!(
+            names,
+            vec!["index_digest".to_owned(), "share_key".to_owned()]
+        );
     }
 
     #[test]
@@ -210,9 +220,17 @@ mod tests {
         assert!(!progress_is_recent(None, now, Duration::from_secs(30)));
         assert!(progress_is_recent(Some(now), now, Duration::from_secs(30)));
         let recent = now.checked_sub(Duration::from_secs(10)).unwrap();
-        assert!(progress_is_recent(Some(recent), now, Duration::from_secs(30)));
+        assert!(progress_is_recent(
+            Some(recent),
+            now,
+            Duration::from_secs(30)
+        ));
         let stale = now.checked_sub(Duration::from_secs(60)).unwrap();
-        assert!(!progress_is_recent(Some(stale), now, Duration::from_secs(30)));
+        assert!(!progress_is_recent(
+            Some(stale),
+            now,
+            Duration::from_secs(30)
+        ));
     }
 
     #[test]

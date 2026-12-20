@@ -30,12 +30,36 @@ pub struct Seeder<C: Connection> {
     verifier: PieceVerifier,
     verified_rx: flume::Receiver<PieceStatus>,
     have_map: StableHaveMap,
+    block_request_rx: Arc<flume::Receiver<(OperationId, BlockRequest)>>,
 
     inner: Arc<Mutex<SeederInner<C>>>,
 }
 
+/// Create the seeder's block-request update handler and its channel.
+/// `Share::start` registers the handler on the connection exactly once; the
+/// channel is shared across task restarts, so restarts never stack update
+/// handlers on the shared connection.
+pub fn block_request_handler(
+    cancel: CancellationToken,
+) -> (
+    Box<dyn UpdateHandler + Send + Sync>,
+    flume::Receiver<(OperationId, BlockRequest)>,
+) {
+    let (handler, rx) = BlockRequestHandler::new(cancel);
+    (Box::new(handler), rx)
+}
+
 impl<C: Connection + Send + Sync + 'static> Seeder<C> {
-    pub async fn new(mut conn: C, share: LocalShareInfo, verifier: PieceVerifier) -> Result<Self> {
+    /// Construct the seeder. The block-request update handler is created by
+    /// [`block_request_handler`] and registered on the connection once by
+    /// `Share::start`; restarting the seeder task reuses the same channel, so
+    /// restarts never stack update handlers.
+    pub async fn new(
+        mut conn: C,
+        share: LocalShareInfo,
+        verifier: PieceVerifier,
+        block_request_rx: Arc<flume::Receiver<(OperationId, BlockRequest)>>,
+    ) -> Result<Self> {
         let (status_handler, verified_rx) = PieceStatusNotifier::new();
         verifier.subscribe(Box::new(status_handler)).await;
 
@@ -45,18 +69,13 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
             verifier,
             verified_rx,
             have_map,
+            block_request_rx,
             inner: Arc::new(Mutex::new(SeederInner::new(conn, share))),
         })
     }
 
     #[instrument(skip_all, err)]
     pub async fn run(mut self, cancel: CancellationToken, retry: Retry) -> Result<()> {
-        let block_request_rx = {
-            let inner = self.inner.lock().await;
-            let (block_req_handler, block_request_rx) = BlockRequestHandler::new(cancel.clone());
-            inner.conn.add_update_handler(Box::new(block_req_handler));
-            block_request_rx
-        };
         let mut tasks = JoinSet::new();
         let mut have_map_sync_interval = interval(Duration::from_secs(30));
         loop {
@@ -93,7 +112,7 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
                         }
                     };
                 }
-                res = block_request_rx.recv_async() => {
+                res = self.block_request_rx.recv_async() => {
                     let (app_call_id, block_req) = res?;
                     backoff_retry!(cancel, retry, {
                         let block_req = block_req.clone();

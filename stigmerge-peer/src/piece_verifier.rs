@@ -1,4 +1,10 @@
-use std::{cmp::Ordering, collections::HashMap, io::SeekFrom, ops::Deref, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, VecDeque},
+    io::SeekFrom,
+    ops::Deref,
+    sync::Arc,
+};
 
 use sha2::{Digest, Sha256};
 use stigmerge_fileindex::{Index, BLOCK_SIZE_BYTES, PIECE_SIZE_BLOCKS, PIECE_SIZE_BYTES};
@@ -62,21 +68,53 @@ impl PieceStatusHandler for PieceStatusNotifier {
     }
 }
 
+/// The verifier's in-process handler chain. Handlers sit behind a
+/// [`std::sync::Mutex`] so the chain can heal itself: a handler whose task
+/// restarted holds a dead receiver, and its send failure must remove it
+/// instead of poisoning every later `update_piece`. `piece_status` runs
+/// under the inner lock with no awaits between, so there is no deadlock risk.
 #[derive(Default)]
 struct HandlerChain {
-    handlers: Vec<Box<dyn PieceStatusHandler + Send + Sync>>,
+    handlers: std::sync::Mutex<Vec<Box<dyn PieceStatusHandler + Send + Sync>>>,
 }
 
 impl HandlerChain {
     fn add(&mut self, handler: Box<dyn PieceStatusHandler + Send + Sync>) {
-        self.handlers.push(handler);
+        self.handlers.lock().unwrap().push(handler);
     }
 }
 
 impl PieceStatusHandler for HandlerChain {
     fn piece_status(&self, status: &PieceStatus) -> Result<()> {
-        for handler in self.handlers.iter() {
-            handler.piece_status(status)?;
+        // Self-healing, mirroring ShareResolver's HandlerChain: collect the
+        // indices of the handlers that failed, drop them, and return Ok, so
+        // one dead handler cannot poison the chain.
+        let mut handlers = self.handlers.lock().unwrap();
+        let mut to_remove = VecDeque::new();
+        for (i, handler) in handlers.iter().enumerate() {
+            if let Err(err) = handler.piece_status(status) {
+                warn!(?err);
+                to_remove.push_back(i);
+            }
+        }
+        if !to_remove.is_empty() {
+            let kept: Vec<_> = handlers
+                .drain(..)
+                .enumerate()
+                .filter(|(i, _)| {
+                    if to_remove.is_empty() {
+                        return true;
+                    }
+                    if to_remove[0] != *i {
+                        true
+                    } else {
+                        to_remove.pop_front();
+                        false
+                    }
+                })
+                .map(|(_, h)| h)
+                .collect();
+            *handlers = kept;
         }
         Ok(())
     }

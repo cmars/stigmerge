@@ -19,20 +19,35 @@ use crate::{
 
 pub struct PeerGossip<C: Connection> {
     inner: Arc<Mutex<PeerGossipInner<C>>>,
-    advertise_peer_rx: flume::Receiver<AdvertisePeerRequest>,
+    advertise_peer_rx: Arc<flume::Receiver<AdvertisePeerRequest>>,
     share_changed_rx: flume::Receiver<crate::types::RemoteShareInfo>,
 }
 
+/// Create the advertise-peer update handler and its channel. `Share::start`
+/// registers the handler on the connection exactly once; the channel is shared
+/// across task restarts, so restarts never stack update handlers on the shared
+/// connection.
+pub fn advertise_peer_handler() -> (
+    Box<dyn UpdateHandler + Send + Sync>,
+    flume::Receiver<AdvertisePeerRequest>,
+) {
+    let (handler, rx) = AdvertisePeerRequestHandler::new();
+    (Box::new(handler), rx)
+}
+
 impl<C: Connection + Send + Sync + 'static> PeerGossip<C> {
+    /// Construct the peer gossip task. The advertise-peer update handler is
+    /// created by [`advertise_peer_handler`] and registered on the connection
+    /// once by `Share::start`; restarting the task reuses the same channel, so
+    /// restarts never stack update handlers.
     pub async fn new(
         conn: C,
         share: LocalShareInfo,
         share_resolver: ShareResolver<C>,
+        advertise_peer_rx: Arc<flume::Receiver<AdvertisePeerRequest>>,
     ) -> Result<Self> {
         let (share_notifier, share_changed_rx) = ShareNotifier::new("peer_gossip");
         share_resolver.subscribe(Box::new(share_notifier)).await;
-        let (advertise_peer, advertise_peer_rx) = AdvertisePeerRequestHandler::new();
-        conn.add_update_handler(Box::new(advertise_peer));
         let inner = Arc::new(Mutex::new(
             PeerGossipInner::new(conn, share, share_resolver).await?,
         ));

@@ -28,26 +28,43 @@ pub struct ShareAnnouncer<C: Connection> {
     retry: Retry,
     conn: C,
     share_announce: Arc<Mutex<ShareAnnounce>>,
-    route_change_rx: flume::Receiver<Vec<RouteId>>,
+    route_change_rx: Arc<flume::Receiver<Vec<RouteId>>>,
+}
+
+/// Create the announcer's dead-routes update handler and its channel.
+/// `Share::start` registers the handler on the connection exactly once; the
+/// channel is shared across task restarts, so restarts never stack update
+/// handlers on the shared connection.
+pub fn dead_routes_update_handler(
+    cancel: CancellationToken,
+) -> (
+    Box<dyn UpdateHandler + Send + Sync>,
+    flume::Receiver<Vec<RouteId>>,
+) {
+    let (handler, rx) = DeadRoutesHandler::new(cancel);
+    (Box::new(handler), rx)
 }
 
 impl<C: Connection + Send + Sync + 'static> ShareAnnouncer<C> {
+    /// Construct the announcer. The dead-routes update handler is created by
+    /// [`dead_routes_update_handler`] and registered on the connection once
+    /// by `Share::start`; restarting the announcer task reuses the same
+    /// channel, so restarts never stack update handlers.
     pub async fn new(
         cancel: CancellationToken,
         retry: Retry,
         mut conn: C,
         index: Index,
+        dead_routes_rx: Arc<flume::Receiver<Vec<RouteId>>>,
     ) -> Result<Self> {
         let cancel = cancel.child_token();
-        let (dead_routes_handler, route_change_rx) = DeadRoutesHandler::new(cancel.clone());
-        conn.add_update_handler(Box::new(dead_routes_handler));
         let share_announce = Arc::new(Mutex::new(ShareAnnounce::new(&mut conn, index).await?));
         Ok(Self {
             cancel,
             retry,
             conn,
             share_announce,
-            route_change_rx,
+            route_change_rx: dead_routes_rx,
         })
     }
 

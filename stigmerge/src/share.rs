@@ -1,4 +1,6 @@
-use std::{ops::Deref, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap, future::Future, ops::Deref, path::PathBuf, sync::Arc, time::Duration,
+};
 
 use anyhow::{Error, Result};
 use path_absolutize::Absolutize;
@@ -6,7 +8,7 @@ use stigmerge_fileindex::{Indexer, Progress};
 use stigmerge_peer::{
     content_addressable::ContentAddressable,
     fetcher,
-    peer_gossip::PeerGossip,
+    peer_gossip::{self, PeerGossip},
     piece_verifier,
     proto::Digest,
     record::{StableHaveMap, StableShareRecord},
@@ -20,7 +22,7 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 use veilid_core::RecordKey;
 use veilnet::{
     connection::{RoutingContext, API},
@@ -88,9 +90,43 @@ pub struct Share<C: Connection> {
     events_rx: broadcast::Receiver<Event>,
 
     pub(crate) tasks: JoinSet<Result<()>>,
+
+    /// Factory map for supervised tasks, keyed by the JoinSet task id of the
+    /// currently running instance. The supervisor re-invokes a factory to
+    /// restart a task after a Transient failure or a panic.
+    task_factories: TaskFactoryMap,
+}
+
+/// A closure that constructs and runs one supervised task. Restarting a task
+/// re-invokes its factory; update handlers are registered once in
+/// [`Share::start`], so re-invoking a factory never stacks handlers on the
+/// shared connection.
+pub(crate) type TaskFactory =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+
+/// Maps each live supervised task's JoinSet task id to its name and factory.
+pub(crate) type TaskFactoryMap = HashMap<tokio::task::Id, (String, TaskFactory)>;
+
+/// Run a supervised task's future so that a panic inside it surfaces as an Err
+/// result the supervisor can classify and restart, instead of a JoinError that
+/// the JoinSet cannot attribute to a task id.
+async fn supervise<F>(future: F) -> Result<()>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    let handle = tokio::spawn(future);
+    match handle.await {
+        Ok(result) => result,
+        Err(join_err) => Err(join_err.into()),
+    }
 }
 
 const SHARE_EVENTS_CAPACITY: usize = 131072;
+
+/// Bound on shutdown: after cancellation, supervised tasks get this long to
+/// end before the supervisor aborts the remainder, so one hung task cannot
+/// keep the process resident.
+const SHARE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
     pub fn new(conn: C, mode: Mode) -> Result<Self> {
@@ -101,6 +137,7 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
             events_tx,
             events_rx,
             tasks: JoinSet::new(),
+            task_factories: TaskFactoryMap::new(),
         };
         Ok(share)
     }
@@ -123,17 +160,29 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
         // failures advance only its own interval, and its exhausted path resets
         // only its own window.
 
-        // Set up share resolver
-        let (share_resolver, resolver_task) = share_resolver::ShareResolver::new_task(
-            cancel.clone(),
-            Retry::default(),
-            self.conn.clone(),
-            &root,
+        // Set up share resolver: register its dead-routes update handler once
+        // on the connection, then spawn the supervised task through a factory
+        // the supervisor can re-invoke. Restarts reuse the same handler and
+        // channel, so they never stack update handlers on the connection.
+        let resolver_handler_token = cancel.child_token();
+        let (dead_routes_handler, dead_routes_rx) =
+            share_resolver::dead_routes_update_handler(resolver_handler_token.clone());
+        self.conn.add_update_handler(dead_routes_handler);
+        let dead_routes_rx = Arc::new(dead_routes_rx);
+        let share_resolver = share_resolver::ShareResolver::new_task(self.conn.clone(), &root);
+        let resolver_handle = share_resolver.clone();
+        self.spawn_supervised(
+            "share_resolver",
+            Arc::new(move || {
+                let resolver = resolver_handle.clone();
+                let dead_routes_rx = dead_routes_rx.clone();
+                resolver.task_future(
+                    resolver_handler_token.clone(),
+                    Retry::default(),
+                    dead_routes_rx,
+                )
+            }),
         );
-        self.tasks.spawn(async move {
-            resolver_task.await??;
-            Ok(())
-        });
 
         // Resolve or create index based on mode
         let mut want_index = None;
@@ -225,54 +274,110 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
         };
         let index = want_index.ok_or(Error::msg("failed to resolve index"))?;
 
-        // For seeding, announce our own share
+        // For seeding, announce our own share. The dead-routes update handler
+        // is registered once on the connection; the supervised task is spawned
+        // through a factory the supervisor can re-invoke, so restarts never
+        // stack update handlers.
         let share = {
+            let announcer_handler_token = cancel.child_token();
+            let (dead_routes_handler, dead_routes_rx) =
+                share_announcer::dead_routes_update_handler(announcer_handler_token.clone());
+            self.conn.add_update_handler(dead_routes_handler);
+            let dead_routes_rx = Arc::new(dead_routes_rx);
             let share_announcer = share_announcer::ShareAnnouncer::new(
-                cancel.clone(),
+                announcer_handler_token.clone(),
                 Retry::default(),
                 self.conn.clone(),
                 index.clone(),
+                dead_routes_rx.clone(),
             )
             .await?;
             let share_info = share_announcer.share_info().await;
             debug!(key = ?share_info.key, index_digest = hex::encode(share_info.want_index_digest));
-            {
-                let cancel = cancel.clone();
-                self.tasks.spawn(async move {
-                    let res = share_announcer.run().await;
-                    cancel.cancel();
-                    res
-                });
-            }
+            let conn = self.conn.clone();
+            let index_for_task = index.clone();
+            self.spawn_supervised(
+                "share_announcer",
+                Arc::new(move || {
+                    let conn = conn.clone();
+                    let index = index_for_task.clone();
+                    let dead_routes_rx = dead_routes_rx.clone();
+                    let announcer_handler_token = announcer_handler_token.clone();
+                    Box::pin(async move {
+                        let share_announcer = share_announcer::ShareAnnouncer::new(
+                            announcer_handler_token,
+                            Retry::default(),
+                            conn,
+                            index,
+                            dead_routes_rx,
+                        )
+                        .await?;
+                        share_announcer.run().await
+                    })
+                }),
+            );
 
             self.events_tx
                 .send(Event::ShareInfo(Box::new(share_info.clone())))?;
             share_info
         };
 
-        // Set up peer gossip
-        let peer_gossip =
-            PeerGossip::new(self.conn.clone(), share.clone(), share_resolver.clone()).await?;
-        {
-            let retry = Retry::default();
-            let cancel = cancel.clone();
-            self.tasks.spawn(async move {
-                peer_gossip.run(cancel, retry).await.map_err(|err| {
-                    error!(?err, "peer gossip task");
-                    err
+        // Set up peer gossip: register its advertise-peer update handler once
+        // on the connection, then spawn the supervised task through a factory
+        // the supervisor can re-invoke.
+        let (advertise_peer_handler, advertise_peer_rx) = peer_gossip::advertise_peer_handler();
+        self.conn.add_update_handler(advertise_peer_handler);
+        let advertise_peer_rx = Arc::new(advertise_peer_rx);
+        let conn = self.conn.clone();
+        let share_for_task = share.clone();
+        let resolver_for_task = share_resolver.clone();
+        let gossip_cancel = cancel.clone();
+        self.spawn_supervised(
+            "peer_gossip",
+            Arc::new(move || {
+                let conn = conn.clone();
+                let share = share_for_task.clone();
+                let resolver = resolver_for_task.clone();
+                let advertise_peer_rx = advertise_peer_rx.clone();
+                let cancel = gossip_cancel.clone();
+                Box::pin(async move {
+                    let peer_gossip =
+                        PeerGossip::new(conn, share, resolver, advertise_peer_rx).await?;
+                    peer_gossip.run(cancel, Retry::default()).await
                 })
-            });
-        }
+            }),
+        );
 
         // Set up piece verifier
         let shared_index = Arc::new(RwLock::new(index.clone()));
         let piece_verifier = piece_verifier::PieceVerifier::new(shared_index.clone()).await;
 
-        // All peers are seeders
-        let seeder =
-            seeder::Seeder::new(self.conn.clone(), share.clone(), piece_verifier.clone()).await?;
-        self.tasks
-            .spawn(seeder.run(cancel.clone(), Retry::default()));
+        // All peers are seeders. The block-request update handler is registered
+        // once on the connection; the supervised task is spawned through a
+        // factory the supervisor can re-invoke.
+        let seeder_handler_token = cancel.child_token();
+        let (block_req_handler, block_request_rx) =
+            seeder::block_request_handler(seeder_handler_token.clone());
+        self.conn.add_update_handler(block_req_handler);
+        let block_request_rx = Arc::new(block_request_rx);
+        let conn = self.conn.clone();
+        let share_for_task = share.clone();
+        let verifier_for_task = piece_verifier.clone();
+        self.spawn_supervised(
+            "seeder",
+            Arc::new(move || {
+                let conn = conn.clone();
+                let share = share_for_task.clone();
+                let verifier = verifier_for_task.clone();
+                let block_request_rx = block_request_rx.clone();
+                let seeder_handler_token = seeder_handler_token.clone();
+                Box::pin(async move {
+                    let seeder =
+                        seeder::Seeder::new(conn, share, verifier, block_request_rx).await?;
+                    seeder.run(seeder_handler_token, Retry::default()).await
+                })
+            }),
+        );
 
         match &self.mode {
             Mode::Seed { .. } => {
@@ -297,11 +402,13 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                     anyhow::bail!("failed to resolve initial shares");
                 }
 
-                // Set up fetcher for fetching mode
+                // Set up fetcher for fetching mode. The supervised task is
+                // spawned through a factory the supervisor can re-invoke.
+                let remote_shares_for_task = remote_shares.clone();
                 let fetcher = fetcher::Fetcher::new(
                     self.conn.clone(),
                     share.clone(),
-                    piece_verifier,
+                    piece_verifier.clone(),
                     share_resolver.clone(),
                     remote_shares,
                 )
@@ -317,20 +424,177 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                     fetcher.subscribe_fetcher_status(),
                     self.events_tx.clone(),
                 ));
-                self.tasks
-                    .spawn(fetcher.run(cancel.clone(), Retry::default()));
+                let conn = self.conn.clone();
+                let share_for_task = share.clone();
+                let verifier_for_task = piece_verifier.clone();
+                let resolver_for_task = share_resolver.clone();
+                let fetcher_cancel = cancel.clone();
+                self.spawn_supervised(
+                    "fetcher",
+                    Arc::new(move || {
+                        let conn = conn.clone();
+                        let share = share_for_task.clone();
+                        let verifier = verifier_for_task.clone();
+                        let resolver = resolver_for_task.clone();
+                        let remote_shares = remote_shares_for_task.clone();
+                        let cancel = fetcher_cancel.clone();
+                        Box::pin(async move {
+                            let fetcher = fetcher::Fetcher::new(
+                                conn,
+                                share,
+                                verifier,
+                                resolver,
+                                remote_shares,
+                            )
+                            .await;
+                            fetcher.run(cancel, Retry::default()).await
+                        })
+                    }),
+                );
             }
         }
 
         Ok(())
     }
 
-    pub async fn join(self) -> Result<()> {
-        self.tasks
-            .join_all()
-            .await
-            .into_iter()
-            .collect::<Result<(), _>>()
+    /// Register a supervised task: spawn its first instance through the factory
+    /// and record the factory so the supervisor can re-invoke it to restart the
+    /// task after a Transient failure or a panic.
+    fn spawn_supervised(&mut self, name: &str, factory: TaskFactory) {
+        let task_id = self.tasks.spawn(supervise(factory())).id();
+        self.task_factories
+            .insert(task_id, (name.to_owned(), factory));
+    }
+
+    /// Supervision loop: first-error-wins over the spawned tasks.
+    ///
+    /// The first task to end with a non-cancelled error classifies it via
+    /// [`stigmerge_peer::classify`]: Transient restarts the task through its
+    /// factory after a backoff delay, Permanent ends the process with
+    /// diagnostics naming the task, and Cancelled shuts down. Each supervised
+    /// task gets its own [`stigmerge_peer::Retry`] backoff window as its
+    /// restart budget: restarts are spaced by the growing interval — an error
+    /// escaping a component constructor cannot hot-loop — and once the window
+    /// is exhausted the failure escalates to Permanent. The loop is bounded
+    /// after cancellation: once the cancel token fires, tasks get
+    /// [`SHARE_SHUTDOWN_TIMEOUT`] to drain before the remainder are aborted, so
+    /// one hung task cannot keep the process resident or hide other tasks' errors.
+    ///
+    /// A task that ends Ok(()) completed by design (progress handlers on
+    /// completion, the fetcher in fetch mode); it is not an error, so fetch-mode
+    /// residency stays normal.
+    pub async fn join(mut self, cancel: CancellationToken) -> Result<()> {
+        let mut factories = self.task_factories;
+        // Per-task restart budgets: each supervised task's consecutive
+        // Transient failures draw from its own exponential-backoff window
+        // (the `Retry` pattern). Once a window is exhausted the failure
+        // escalates to Permanent instead of restarting again.
+        let mut restart_backoffs: HashMap<String, Retry> = HashMap::new();
+        let mut shutdown_armed = false;
+        loop {
+            // Once cancellation has been observed, bound the drain: a task that
+            // never observes cancellation cannot keep the process resident or
+            // hide other tasks' errors.
+            let completion = if shutdown_armed {
+                match tokio::time::timeout(SHARE_SHUTDOWN_TIMEOUT, self.tasks.join_next_with_id())
+                    .await
+                {
+                    Ok(completion) => completion,
+                    Err(_elapsed) => {
+                        warn!("shutdown timed out; aborting remaining tasks");
+                        self.tasks.abort_all();
+                        return Err(CancelError.into());
+                    }
+                }
+            } else {
+                self.tasks.join_next_with_id().await
+            };
+            let Some(completion) = completion else {
+                // The set drained: every task ended.
+                return if shutdown_armed {
+                    Err(CancelError.into())
+                } else {
+                    Ok(())
+                };
+            };
+            let (task_id, joined) = match completion {
+                Ok(joined) => joined,
+                Err(join_err) => {
+                    // Defensive: a JoinError with no attributable task id (e.g.,
+                    // an abort during bounded shutdown). Log and keep supervising.
+                    warn!(
+                        ?join_err,
+                        "task ended with a join error; no restart available"
+                    );
+                    continue;
+                }
+            };
+            let name = factories
+                .get(&task_id)
+                .map(|(name, _)| name.clone())
+                .unwrap_or_else(|| format!("task {task_id}"));
+            match joined {
+                Ok(()) => {
+                    // Task completed by design; leave it completed.
+                }
+                Err(err) => {
+                    use stigmerge_peer::Failure;
+                    match stigmerge_peer::classify(&err) {
+                        Failure::Transient => {
+                            if cancel.is_cancelled() {
+                                // Cancellation is in progress: a task that keeps
+                                // failing must not spin the supervisor during
+                                // shutdown; let the bounded drain finish.
+                                debug!(task = %name, ?err, "task failed during cancellation; not restarting");
+                                shutdown_armed = true;
+                                continue;
+                            }
+                            let factory = factories.remove(&task_id);
+                            match factory {
+                                Some((_, factory)) => {
+                                    // Bounded consecutive-restart policy: the
+                                    // per-task backoff window spaces restarts
+                                    // out, and once exhausted `next_backoff`
+                                    // returns None, escalating to Permanent.
+                                    let retry = restart_backoffs.entry(name.clone()).or_default();
+                                    let Some(delay) = retry.0.lock().await.next_backoff() else {
+                                        error!(task = %name, ?err, "task exceeded its restart budget; ending process");
+                                        cancel.cancel();
+                                        return Err(err);
+                                    };
+                                    select! {
+                                        _ = cancel.cancelled() => {
+                                            debug!(task = %name, "cancellation during restart backoff; not restarting");
+                                            shutdown_armed = true;
+                                        }
+                                        _ = tokio::time::sleep(delay) => {
+                                            info!(task = %name, ?delay, "restarting task after transient failure");
+                                            let new_id = self.tasks.spawn(supervise(factory())).id();
+                                            factories.insert(new_id, (name, factory));
+                                        }
+                                    }
+                                }
+                                // Unsupervised task (UI helpers in app.rs):
+                                // nothing to restart; keep supervising the rest.
+                                None => {
+                                    warn!(task = %name, ?err, "unsupervised task failed; no restart available");
+                                }
+                            }
+                        }
+                        Failure::Permanent => {
+                            error!(task = %name, ?err, "permanent task failure; ending process");
+                            cancel.cancel();
+                            return Err(err);
+                        }
+                        Failure::Cancelled => {
+                            debug!(task = %name, "task cancelled; shutting down");
+                            cancel.cancel();
+                            shutdown_armed = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn send_indexer_progress(
@@ -391,5 +655,178 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use stigmerge_peer::{classify, Failure};
+    use tokio_util::sync::CancellationToken;
+    use veilid_core::VeilidAPIError;
+    use veilnet::connection::testing::{
+        create_test_api, StubAPI, StubConnection, StubRoutingContext,
+    };
+
+    /// An error the T1 classification treats as recoverable: the supervisor
+    /// must restart the task through its factory, not end the process.
+    fn transient_error() -> anyhow::Error {
+        anyhow::Error::new(VeilidAPIError::TryAgain {
+            message: "injected transient failure".into(),
+        })
+    }
+
+    /// A stub connection backed by an isolated veilid test node, following the
+    /// fault-test pattern in `stigmerge_peer`. The supervised tasks under test
+    /// never touch the connection; the stub exists to satisfy `Share::new`'s
+    /// `Connection` bound and to observe update-handler registrations.
+    async fn stub_connection(tag: &str) -> (StubConnection, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("stigmerge-fault-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let veilid_api = create_test_api(&dir).await.expect("veilid test api");
+        (
+            StubConnection::new(StubRoutingContext::new(StubAPI::new(veilid_api))),
+            dir,
+        )
+    }
+
+    /// A supervised task that fails with a Transient error is restarted through
+    /// its factory, and the app recovers rather than exiting: once the restarted
+    /// task completes, the supervision loop ends normally instead of surfacing
+    /// the transient error.
+    #[tokio::test]
+    async fn test_transient_error_restarts_task() {
+        // The mode is never exercised: the test drives `spawn_supervised` and
+        // `join` directly rather than `Share::start`.
+        let (conn, dir) = stub_connection("transient").await;
+        let mut share = Share::new(
+            conn,
+            Mode::Seed {
+                path: PathBuf::from("/nonexistent"),
+            },
+        )
+        .expect("share");
+
+        // Pin the T1 classification of the injected failure: a Veilid TryAgain
+        // is recoverable, so the supervisor restarts the task.
+        assert_eq!(classify(&transient_error()), Failure::Transient);
+
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory: TaskFactory = Arc::new({
+            let factory_calls = factory_calls.clone();
+            move || {
+                let call = factory_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    if call == 1 {
+                        Err(transient_error())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        });
+        share.spawn_supervised("transient-task", factory);
+
+        let joined = tokio::time::timeout(
+            Duration::from_secs(30),
+            share.join(CancellationToken::new()),
+        )
+        .await
+        .expect("supervision loop must not hang");
+        // The app recovered: the first failure was classified Transient, the
+        // supervisor re-invoked the factory, and the restarted task completed,
+        // so the loop ended Ok rather than exiting with the transient error.
+        assert!(
+            joined.is_ok(),
+            "supervision must recover after a transient failure, got: {joined:?}"
+        );
+        // One transient failure produced exactly one restart, and the second
+        // instance completed the set.
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A supervised task that panics is restarted by the supervisor, and update
+    /// handler registrations do not stack across restarts: handlers are
+    /// registered once in `Share::start`, and the restart path re-invokes only
+    /// the factory. The test counts `add_update_handler` calls on the stub
+    /// connection at every factory invocation; the count never grows.
+    #[tokio::test]
+    async fn test_panicked_task_restarts() {
+        const PANIC_FAILURES: usize = 3;
+
+        let (mut conn, dir) = stub_connection("panic").await;
+        let registrations = Arc::new(AtomicUsize::new(0));
+        {
+            let registrations = registrations.clone();
+            conn.add_update_handler = Arc::new(std::sync::Mutex::new(move |_handler| {
+                registrations.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        // Register one update handler through the production constructor, exactly
+        // as `Share::start` does once per component.
+        let (handler, _rx) =
+            stigmerge_peer::seeder::block_request_handler(CancellationToken::new());
+        conn.add_update_handler(handler);
+        assert_eq!(registrations.load(Ordering::SeqCst), 1);
+
+        // Sample the registration count at every factory invocation: restarts
+        // must never stack handlers on the connection.
+        let registrations_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory: TaskFactory = Arc::new({
+            let factory_calls = factory_calls.clone();
+            let registrations = registrations.clone();
+            let registrations_seen = registrations_seen.clone();
+            move || {
+                let call = factory_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                registrations_seen
+                    .lock()
+                    .unwrap()
+                    .push(registrations.load(Ordering::SeqCst));
+                Box::pin(async move {
+                    if call <= PANIC_FAILURES {
+                        panic!("injected panic in supervised task (invocation {call})");
+                    }
+                    Ok(())
+                })
+            }
+        });
+
+        let mut share = Share::new(
+            conn,
+            Mode::Seed {
+                path: PathBuf::from("/nonexistent"),
+            },
+        )
+        .expect("share");
+        share.spawn_supervised("panicking-task", factory);
+
+        let joined = tokio::time::timeout(
+            Duration::from_secs(30),
+            share.join(CancellationToken::new()),
+        )
+        .await
+        .expect("supervision loop must not hang");
+        // The app recovered: each panic was classified Transient and restarted
+        // through the factory, and the final instance completed the set.
+        assert!(
+            joined.is_ok(),
+            "supervision must recover after panics, got: {joined:?}"
+        );
+        // Three panics produced exactly three restarts; the fourth invocation
+        // completed.
+        assert_eq!(factory_calls.load(Ordering::SeqCst), PANIC_FAILURES + 1);
+        // Handlers did not stack: the single registration survived every restart.
+        assert_eq!(registrations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *registrations_seen.lock().unwrap(),
+            vec![1; PANIC_FAILURES + 1]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

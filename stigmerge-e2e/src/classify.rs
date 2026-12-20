@@ -137,41 +137,83 @@ mod tests {
 
     #[test]
     fn digest_match_is_pass_regardless_of_process_states() {
-        for fetcher in [ProcessState::Alive, ProcessState::Exited, ProcessState::NotStarted] {
-            for seeder in [ProcessState::Alive, ProcessState::Exited, ProcessState::NotStarted] {
+        for fetcher in [
+            ProcessState::Alive,
+            ProcessState::Exited,
+            ProcessState::NotStarted,
+        ] {
+            for seeder in [
+                ProcessState::Alive,
+                ProcessState::Exited,
+                ProcessState::NotStarted,
+            ] {
                 let outcome = classify(&input(true, fetcher, seeder, false, false));
-                assert_eq!(outcome, Outcome::Pass, "fetcher={fetcher:?} seeder={seeder:?}");
+                assert_eq!(
+                    outcome,
+                    Outcome::Pass,
+                    "fetcher={fetcher:?} seeder={seeder:?}"
+                );
             }
         }
     }
 
     #[test]
     fn fetcher_exited_before_convergence_is_dead_process() {
-        let outcome = classify(&input(false, ProcessState::Exited, ProcessState::Alive, false, false));
+        let outcome = classify(&input(
+            false,
+            ProcessState::Exited,
+            ProcessState::Alive,
+            false,
+            false,
+        ));
         assert_eq!(outcome, Outcome::DeadProcess);
     }
 
     #[test]
     fn alive_fetcher_with_progress_is_fetch_stall() {
-        let outcome = classify(&input(false, ProcessState::Alive, ProcessState::Alive, true, false));
+        let outcome = classify(&input(
+            false,
+            ProcessState::Alive,
+            ProcessState::Alive,
+            true,
+            false,
+        ));
         assert_eq!(outcome, Outcome::FetchStall);
     }
 
     #[test]
     fn alive_fetcher_without_progress_is_hung_process() {
-        let outcome = classify(&input(false, ProcessState::Alive, ProcessState::Alive, false, false));
+        let outcome = classify(&input(
+            false,
+            ProcessState::Alive,
+            ProcessState::Alive,
+            false,
+            false,
+        ));
         assert_eq!(outcome, Outcome::HungProcess);
     }
 
     #[test]
     fn seed_stage_failure_with_dead_seeder_is_dead_process() {
-        let outcome = classify(&input(false, ProcessState::NotStarted, ProcessState::Exited, false, false));
+        let outcome = classify(&input(
+            false,
+            ProcessState::NotStarted,
+            ProcessState::Exited,
+            false,
+            false,
+        ));
         assert_eq!(outcome, Outcome::DeadProcess);
     }
 
     #[test]
     fn seed_stage_failure_with_silent_seeder_is_hung_process() {
-        let outcome = classify(&input(false, ProcessState::NotStarted, ProcessState::Alive, false, false));
+        let outcome = classify(&input(
+            false,
+            ProcessState::NotStarted,
+            ProcessState::Alive,
+            false,
+            false,
+        ));
         assert_eq!(outcome, Outcome::HungProcess);
     }
 
@@ -179,7 +221,13 @@ mod tests {
     fn seed_stage_failure_with_working_seeder_is_fetch_stall() {
         // The seeder's app is progressing but never produces a share key:
         // convergence never happens even though something is alive and busy.
-        let outcome = classify(&input(false, ProcessState::NotStarted, ProcessState::Alive, false, true));
+        let outcome = classify(&input(
+            false,
+            ProcessState::NotStarted,
+            ProcessState::Alive,
+            false,
+            true,
+        ));
         assert_eq!(outcome, Outcome::FetchStall);
     }
 

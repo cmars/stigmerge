@@ -135,7 +135,11 @@ fn push_evidence(evidence: &Evidence, out: &mut String) {
     let mut first = true;
     out.push('{');
     push_key(out, &mut first, "digest_match");
-    out.push_str(if evidence.digest_match { "true" } else { "false" });
+    out.push_str(if evidence.digest_match {
+        "true"
+    } else {
+        "false"
+    });
     push_key(out, &mut first, "expected_digest");
     push_json_string(&evidence.expected_digest, out);
     push_key(out, &mut first, "fetch_digest");
@@ -144,9 +148,17 @@ fn push_evidence(evidence: &Evidence, out: &mut String) {
         None => out.push_str("null"),
     }
     push_key(out, &mut first, "fetcher_alive_at_exit");
-    out.push_str(if evidence.fetcher_alive_at_exit { "true" } else { "false" });
+    out.push_str(if evidence.fetcher_alive_at_exit {
+        "true"
+    } else {
+        "false"
+    });
     push_key(out, &mut first, "seeder_alive_at_exit");
-    out.push_str(if evidence.seeder_alive_at_exit { "true" } else { "false" });
+    out.push_str(if evidence.seeder_alive_at_exit {
+        "true"
+    } else {
+        "false"
+    });
     push_key(out, &mut first, "subject");
     push_json_string(evidence.subject.as_str(), out);
     push_key(out, &mut first, "last_log_line");
@@ -197,8 +209,10 @@ mod tests {
         assert!(line.contains("\"run_index\":0"));
         assert!(line.contains("\"outcome\":\"fetch-stall\""));
         assert!(line.contains("\"duration_ms\":1234"));
-        assert!(line.contains("\"seeder_provenance\":{\"path\":\"/tmp/stigmerge\",\"sha256\":\"ab12\"}"));
-        assert!(line.contains("\"fetcher_provenance\":{\"path\":\"/tmp/stigmerge\",\"sha256\":\"ab12\"}"));
+        assert!(line
+            .contains("\"seeder_provenance\":{\"path\":\"/tmp/stigmerge\",\"sha256\":\"ab12\"}"));
+        assert!(line
+            .contains("\"fetcher_provenance\":{\"path\":\"/tmp/stigmerge\",\"sha256\":\"ab12\"}"));
         assert!(line.contains("\"digest_match\":false"));
         assert!(line.contains("\"expected_digest\":\"deadbeef\""));
         assert!(line.contains("\"fetch_digest\":null"));
@@ -216,8 +230,14 @@ mod tests {
         record.scenario = "up\ngrade".to_owned();
         let line = record.to_json_line();
         // Still exactly one line: raw newlines and control chars are escaped.
-        assert_eq!(line.matches('\n').count(), 0, "record must be a single line: {line}");
-        assert!(line.contains("\"last_log_line\":\"line \\\"one\\\"\\nline \\\\two\\\\\\u0001line\""));
+        assert_eq!(
+            line.matches('\n').count(),
+            0,
+            "record must be a single line: {line}"
+        );
+        assert!(
+            line.contains("\"last_log_line\":\"line \\\"one\\\"\\nline \\\\two\\\\\\u0001line\"")
+        );
         assert!(line.contains("\"fetch_digest\":\"cafe\""));
         assert!(line.contains("\"scenario\":\"up\\ngrade\""));
     }

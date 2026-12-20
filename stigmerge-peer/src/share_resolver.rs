@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use tokio::{select, spawn, sync::Mutex, task::JoinHandle};
+use tokio::{select, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{instrument, trace, warn};
 use veilid_core::{RecordKey, RouteId, ValueSubkeyRangeSet, VeilidRouteChange};
@@ -29,29 +29,54 @@ pub struct ShareResolver<C: Connection> {
 struct TaskArgs<C: Connection> {
     cancel: CancellationToken,
     retry: Retry,
-    dead_routes_rx: flume::Receiver<Vec<RouteId>>,
+    dead_routes_rx: Arc<flume::Receiver<Vec<RouteId>>>,
     inner: Arc<Mutex<ShareResolverInner<C>>>,
 }
 
+/// Create the resolver's dead-routes update handler and its channel.
+/// `Share::start` registers the handler on the connection exactly once; the
+/// channel is shared across task restarts, so restarts never stack update
+/// handlers on the shared connection.
+pub fn dead_routes_update_handler(
+    cancel: CancellationToken,
+) -> (
+    Box<dyn UpdateHandler + Send + Sync>,
+    flume::Receiver<Vec<RouteId>>,
+) {
+    let (handler, rx) = DeadRoutesHandler::new(cancel);
+    (Box::new(handler), rx)
+}
+
 impl<C: Connection + Send + Sync + 'static> ShareResolver<C> {
-    pub fn new_task(
+    /// Construct the resolver. The dead-routes update handler is created by
+    /// [`dead_routes_update_handler`] and registered on the connection once
+    /// by `Share::start`; restarting the resolver task reuses the same
+    /// channel, so restarts never stack update handlers.
+    pub fn new_task(conn: C, root: &Path) -> Self {
+        let inner = Arc::new(Mutex::new(ShareResolverInner::new(conn, root)));
+        Self { inner }
+    }
+
+    /// Produce the resolver's supervision-loop future for a supervisor factory
+    /// closure. Re-invoking restarts the task with fresh backoff state; the
+    /// resolver state (shared with the gossip and fetch tasks) and the
+    /// dead-routes channel survive restarts.
+    pub fn task_future(
+        &self,
         cancel: CancellationToken,
         retry: Retry,
-        conn: C,
-        root: &Path,
-    ) -> (Self, JoinHandle<Result<()>>) {
-        let (dead_routes_handler, dead_routes_rx) = DeadRoutesHandler::new(cancel.child_token());
-        conn.add_update_handler(Box::new(dead_routes_handler));
-        let inner = Arc::new(Mutex::new(ShareResolverInner::new(conn, root)));
-
-        let task = spawn(Self::run(TaskArgs {
-            cancel: cancel.child_token(),
-            retry,
-            dead_routes_rx,
-            inner: inner.clone(),
-        }));
-
-        (Self { inner }, task)
+        dead_routes_rx: Arc<flume::Receiver<Vec<RouteId>>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            Self::run(TaskArgs {
+                cancel,
+                retry,
+                dead_routes_rx,
+                inner,
+            })
+            .await
+        })
     }
 
     pub async fn subscribe(&self, handler: Box<dyn ShareHandler + Send + Sync>) {
@@ -356,7 +381,7 @@ mod tests {
     use crate::{
         proto::{Encoder, HaveMapRef, Header, PeerMapRef},
         retry::Retry,
-        share_resolver::ShareResolver,
+        share_resolver::{dead_routes_update_handler, ShareResolver},
         tests::temp_file,
     };
 
@@ -466,8 +491,11 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let retry = Retry::default();
-        let (resolver, resolver_task) =
-            ShareResolver::new_task(cancel.clone(), retry, conn, index.root());
+        let (dead_routes_handler, dead_routes_rx) =
+            dead_routes_update_handler(cancel.child_token());
+        veilnet::Connection::add_update_handler(&conn, dead_routes_handler);
+        let resolver = ShareResolver::new_task(conn, index.root());
+        let resolver_task = resolver.task_future(cancel.clone(), retry, Arc::new(dead_routes_rx));
 
         // Test adding a share - this should resolve to index
         let share_info = resolver.add_share(&fake_key).await.expect("add share");
@@ -511,7 +539,7 @@ mod tests {
         cancel.cancel();
 
         // Service run terminates
-        resolver_task.await.unwrap().unwrap_err();
+        resolver_task.await.unwrap_err();
     }
 
     #[tokio::test]
@@ -564,8 +592,11 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let retry = Retry::default();
-        let (resolver, resolver_task) =
-            ShareResolver::new_task(cancel.clone(), retry, conn, index.root());
+        let (dead_routes_handler, dead_routes_rx) =
+            dead_routes_update_handler(cancel.child_token());
+        veilnet::Connection::add_update_handler(&conn, dead_routes_handler);
+        let resolver = ShareResolver::new_task(conn, index.root());
+        let resolver_task = resolver.task_future(cancel.clone(), retry, Arc::new(dead_routes_rx));
 
         // Test adding a share - this should resolve to header with peer_map and have_map
         let share_info = resolver.add_share(&fake_key).await.expect("add share");
@@ -608,6 +639,6 @@ mod tests {
         cancel.cancel();
 
         // Service run terminates with either cancelled or receive error
-        resolver_task.await.unwrap().unwrap_err();
+        resolver_task.await.unwrap_err();
     }
 }

@@ -153,31 +153,31 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                 retry,
                 {
                     let cancel_iter = cancel.clone();
-                    self.state = match self.state {
-                        // Only unrecoverable failures are permanent; a
-                        // transient failure retries with backoff (T1
-                        // classification).
-                        State::Indexing => self
-                            .index(cancel_iter)
-                            .await
-                            .map_err(|err| match classify(&err) {
-                                Failure::Permanent => backoff::Error::Permanent(err),
-                                Failure::Transient | Failure::Cancelled => err.into(),
+                    self.state =
+                        match self.state {
+                            // Only unrecoverable failures are permanent; a
+                            // transient failure retries with backoff (T1
+                            // classification).
+                            State::Indexing => self.index(cancel_iter).await.map_err(|err| {
+                                match classify(&err) {
+                                    Failure::Permanent => backoff::Error::Permanent(err),
+                                    Failure::Transient | Failure::Cancelled => err.into(),
+                                }
                             })?,
-                        State::Planning { ref have_index } => self
-                            .plan(cancel_iter, have_index.clone())
-                            .await
-                            .map_err(|err| match classify(&err) {
-                                Failure::Permanent => backoff::Error::Permanent(err),
-                                Failure::Transient | Failure::Cancelled => err.into(),
-                            })?,
-                        State::Fetching => self.fetch(cancel_iter).await?,
-                        State::Done => {
-                            info!("done");
-                            cancel.cancelled().await;
-                            return Ok(());
-                        }
-                    };
+                            State::Planning { ref have_index } => self
+                                .plan(cancel_iter, have_index.clone())
+                                .await
+                                .map_err(|err| match classify(&err) {
+                                    Failure::Permanent => backoff::Error::Permanent(err),
+                                    Failure::Transient | Failure::Cancelled => err.into(),
+                                })?,
+                            State::Fetching => self.fetch(cancel_iter).await?,
+                            State::Done => {
+                                info!("done");
+                                cancel.cancelled().await;
+                                return Ok(());
+                            }
+                        };
                 },
                 {
                     self.conn.reset().await?;

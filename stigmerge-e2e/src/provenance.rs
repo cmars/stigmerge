@@ -82,7 +82,10 @@ mod tests {
         let bin = dir.path().join("fake-binary");
         std::fs::write(&bin, "abc").unwrap();
         let prov = binary_provenance(&bin).unwrap();
-        assert_eq!(prov.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            prov.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         assert_eq!(prov.path, bin.display().to_string());
         assert!(binary_provenance(&dir.path().join("missing")).is_err());
     }

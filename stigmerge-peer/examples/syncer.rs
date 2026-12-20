@@ -18,11 +18,15 @@ use path_absolutize::Absolutize;
 use stigmerge_fileindex::Indexer;
 use stigmerge_peer::content_addressable::ContentAddressable;
 use stigmerge_peer::fetcher::Fetcher;
-use stigmerge_peer::peer_gossip::PeerGossip;
+use stigmerge_peer::peer_gossip::{advertise_peer_handler, PeerGossip};
 use stigmerge_peer::piece_verifier::PieceVerifier;
-use stigmerge_peer::seeder::Seeder;
-use stigmerge_peer::share_announcer::ShareAnnouncer;
-use stigmerge_peer::share_resolver::ShareResolver;
+use stigmerge_peer::seeder::{block_request_handler, Seeder};
+use stigmerge_peer::share_announcer::{
+    dead_routes_update_handler as announcer_dead_routes_handler, ShareAnnouncer,
+};
+use stigmerge_peer::share_resolver::{
+    dead_routes_update_handler as resolver_dead_routes_handler, ShareResolver,
+};
 use stigmerge_peer::{new_connection, Error, Retry};
 use tokio::select;
 use tokio::task::JoinSet;
@@ -85,12 +89,16 @@ async fn main() -> std::result::Result<(), Error> {
     let mut tasks = JoinSet::new();
 
     // Set up share resolver for bootstrap
-    let (share_resolver, resolver_task) =
-        ShareResolver::new_task(cancel.clone(), retry.clone(), conn.clone(), &root);
-    tasks.spawn(async move {
-        resolver_task.await??;
-        Ok(())
-    });
+    let (resolver_dead_routes_handler, resolver_dead_routes_rx) =
+        resolver_dead_routes_handler(cancel.child_token());
+    veilnet::Connection::add_update_handler(&conn, resolver_dead_routes_handler);
+    let share_resolver = ShareResolver::new_task(conn.clone(), &root);
+    let resolver_task = share_resolver.task_future(
+        cancel.clone(),
+        retry.clone(),
+        std::sync::Arc::new(resolver_dead_routes_rx),
+    );
+    tasks.spawn(resolver_task);
 
     // Resolve bootstrap share keys and want_index_digest
     let mut index = None;
@@ -134,8 +142,18 @@ async fn main() -> std::result::Result<(), Error> {
     info!(index_digest = hex::encode(index_digest));
 
     // Announce our own share of the index
-    let share_announcer =
-        ShareAnnouncer::new(cancel.clone(), retry.clone(), conn.clone(), index.clone()).await?;
+    let announcer_handler_token = cancel.child_token();
+    let (announcer_dead_routes_handler, announcer_dead_routes_rx) =
+        announcer_dead_routes_handler(announcer_handler_token.clone());
+    veilnet::Connection::add_update_handler(&conn, announcer_dead_routes_handler);
+    let share_announcer = ShareAnnouncer::new(
+        announcer_handler_token,
+        retry.clone(),
+        conn.clone(),
+        index.clone(),
+        std::sync::Arc::new(announcer_dead_routes_rx),
+    )
+    .await?;
     let share_info = share_announcer.share_info().await;
     tasks.spawn(share_announcer.run());
 
@@ -146,7 +164,15 @@ async fn main() -> std::result::Result<(), Error> {
         PieceVerifier::new(std::sync::Arc::new(tokio::sync::RwLock::new(index.clone()))).await;
 
     // Set up seeder
-    let seeder = Seeder::new(conn.clone(), share_info.clone(), piece_verifier.clone()).await?;
+    let (block_req_handler, block_request_rx) = block_request_handler(cancel.child_token());
+    veilnet::Connection::add_update_handler(&conn, block_req_handler);
+    let seeder = Seeder::new(
+        conn.clone(),
+        share_info.clone(),
+        piece_verifier.clone(),
+        std::sync::Arc::new(block_request_rx),
+    )
+    .await?;
     tasks.spawn(seeder.run(cancel.clone(), retry.clone()));
 
     // Add bootstrap shares for fetching
@@ -157,8 +183,15 @@ async fn main() -> std::result::Result<(), Error> {
         initial_shares.push(remote_share);
     }
 
-    let peer_gossip =
-        PeerGossip::new(conn.clone(), share_info.clone(), share_resolver.clone()).await?;
+    let (advertise_peer_handler, advertise_peer_rx) = advertise_peer_handler();
+    veilnet::Connection::add_update_handler(&conn, advertise_peer_handler);
+    let peer_gossip = PeerGossip::new(
+        conn.clone(),
+        share_info.clone(),
+        share_resolver.clone(),
+        std::sync::Arc::new(advertise_peer_rx),
+    )
+    .await?;
     tasks.spawn(peer_gossip.run(cancel.clone(), retry.clone()));
 
     // Create and run fetcher

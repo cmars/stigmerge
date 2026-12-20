@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use tokio::sync::broadcast;
-use veilid_core::{CRYPTO_KIND_VLD0, DHTSchema, VeilidAPIError};
+use veilid_core::{DHTSchema, VeilidAPIError, CRYPTO_KIND_VLD0};
 use veilnet::connection::{
     testing::{create_test_api, StubAPI, StubRoutingContext},
     RoutingContext,
@@ -37,7 +37,11 @@ async fn test_classify() {
     let lagged: Error = broadcast::error::RecvError::Lagged(3).into();
 
     let cases: Vec<(&str, Error, Failure)> = vec![
-        ("cancel error", anyhow::Error::new(CancelError), Failure::Cancelled),
+        (
+            "cancel error",
+            anyhow::Error::new(CancelError),
+            Failure::Cancelled,
+        ),
         (
             "wrapped cancel error",
             anyhow::Error::new(CancelError).context("while syncing"),

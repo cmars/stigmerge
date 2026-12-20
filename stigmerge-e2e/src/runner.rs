@@ -127,7 +127,8 @@ pub async fn run(config: &Config) -> Result<Summary> {
             };
             let outcome = async {
                 for run_index in 0..config.runs {
-                    let record = upgrade_run(config, run_index, &old_build.binary, &binaries).await?;
+                    let record =
+                        upgrade_run(config, run_index, &old_build.binary, &binaries).await?;
                     summary.add(&record, &mut sink)?;
                 }
                 Ok::<(), anyhow::Error>(())
@@ -231,7 +232,13 @@ impl ProcessWatch {
 
     /// Poll the process, recording the exit once observed.
     fn poll(&mut self) -> Result<()> {
-        if !self.exited && self.child.try_wait().context("wait on stigmerge process")?.is_some() {
+        if !self.exited
+            && self
+                .child
+                .try_wait()
+                .context("wait on stigmerge process")?
+                .is_some()
+        {
             self.exited = true;
         }
         Ok(())
@@ -443,11 +450,7 @@ impl RunFacts<'_> {
 /// Every spawned child is killed and reaped on every exit path, so an error
 /// after a spawn never orphans a live child that would perturb the
 /// live-network stall-rate measurement (see ChildPool).
-async fn seed_fetch_run(
-    config: &Config,
-    run_index: usize,
-    binaries: &Binaries,
-) -> Result<Record> {
+async fn seed_fetch_run(config: &Config, run_index: usize, binaries: &Binaries) -> Result<Record> {
     let mut pool = ChildPool::new();
     let result = seed_fetch_run_body(config, run_index, binaries, &mut pool).await;
     // Kill and reap every spawned child on every exit path, like the old
@@ -483,9 +486,13 @@ async fn seed_fetch_run_body(
     )?;
     let mut seeder_tracker = ProgressTracker::new(&seed_log, &seed_state_dir);
 
-    let seed_key =
-        wait_for_seed_key(&seed_state_dir, pool.watch(seeder_idx), &mut seeder_tracker, config.max_poll_delay)
-            .await?;
+    let seed_key = wait_for_seed_key(
+        &seed_state_dir,
+        pool.watch(seeder_idx),
+        &mut seeder_tracker,
+        config.max_poll_delay,
+    )
+    .await?;
     let Some(seed_key) = seed_key else {
         // Seed-stage failure: the seeder never produced a share key. The
         // seeder is the classification subject.
@@ -494,10 +501,8 @@ async fn seed_fetch_run_body(
             fetcher: ProcessState::NotStarted,
             seeder: pool.watch(seeder_idx).state(),
             fetcher_progress: false,
-            seeder_progress: seeder_tracker.progressing(
-                Instant::now(),
-                Duration::from_secs(config.max_poll_delay),
-            ),
+            seeder_progress: seeder_tracker
+                .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
         });
         let seeder_alive = !pool.watch(seeder_idx).exited();
         pool.watch(seeder_idx).kill_wait().await;
@@ -540,14 +545,10 @@ async fn seed_fetch_run_body(
         digest_match,
         fetcher: pool.watch(fetcher_idx).state(),
         seeder: pool.watch(seeder_idx).state(),
-        fetcher_progress: fetcher_tracker.progressing(
-            Instant::now(),
-            Duration::from_secs(config.max_poll_delay),
-        ),
-        seeder_progress: seeder_tracker.progressing(
-            Instant::now(),
-            Duration::from_secs(config.max_poll_delay),
-        ),
+        fetcher_progress: fetcher_tracker
+            .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
+        seeder_progress: seeder_tracker
+            .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
     });
 
     // Process liveness at classification time is the "process liveness at
@@ -629,9 +630,13 @@ async fn upgrade_run_body(
     )?;
     let mut old_tracker = ProgressTracker::new(&old_seed_log, &seed_state_dir);
 
-    let seed_key =
-        wait_for_seed_key(&seed_state_dir, pool.watch(old_seeder_idx), &mut old_tracker, config.max_poll_delay)
-            .await?;
+    let seed_key = wait_for_seed_key(
+        &seed_state_dir,
+        pool.watch(old_seeder_idx),
+        &mut old_tracker,
+        config.max_poll_delay,
+    )
+    .await?;
     let Some(seed_key) = seed_key else {
         // Seed-stage failure: the old seeder never produced a share key.
         let outcome = classify(&ClassificationInput {
@@ -639,10 +644,8 @@ async fn upgrade_run_body(
             fetcher: ProcessState::NotStarted,
             seeder: pool.watch(old_seeder_idx).state(),
             fetcher_progress: false,
-            seeder_progress: old_tracker.progressing(
-                Instant::now(),
-                Duration::from_secs(config.max_poll_delay),
-            ),
+            seeder_progress: old_tracker
+                .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
         });
         let seeder_alive = !pool.watch(old_seeder_idx).exited();
         pool.watch(old_seeder_idx).kill_wait().await;
@@ -700,14 +703,10 @@ async fn upgrade_run_body(
         digest_match,
         fetcher: pool.watch(fetcher_idx).state(),
         seeder: ProcessState::Exited,
-        fetcher_progress: fetcher_tracker.progressing(
-            Instant::now(),
-            Duration::from_secs(config.max_poll_delay),
-        ),
-        seeder_progress: old_tracker.progressing(
-            Instant::now(),
-            Duration::from_secs(config.max_poll_delay),
-        ),
+        fetcher_progress: fetcher_tracker
+            .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
+        seeder_progress: old_tracker
+            .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
     });
 
     // The old seeder is dead by design (killed above), so the seeder liveness
@@ -758,7 +757,11 @@ impl OldBuild {
             .status()
             .context("run git worktree add")?;
         if !status.success() {
-            bail!("git worktree add --detach {} {} failed", worktree.display(), old_ref);
+            bail!(
+                "git worktree add --detach {} {} failed",
+                worktree.display(),
+                old_ref
+            );
         }
         let binary = worktree.join("target/debug/stigmerge");
         let status = std::process::Command::new("cargo")
@@ -789,7 +792,10 @@ impl OldBuild {
         match status {
             Ok(status) if status.success() => {}
             _ => {
-                let _ = std::process::Command::new("git").arg("worktree").arg("prune").status();
+                let _ = std::process::Command::new("git")
+                    .arg("worktree")
+                    .arg("prune")
+                    .status();
             }
         }
     }

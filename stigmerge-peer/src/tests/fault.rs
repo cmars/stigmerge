@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use veilid_core::{
-    BareRecordKey, CRYPTO_KIND_VLD0, OperationId, RecordKey, VeilidAPIError, VeilidAppCall,
+    BareRecordKey, OperationId, RecordKey, VeilidAPIError, VeilidAppCall, CRYPTO_KIND_VLD0,
 };
 use veilnet::connection::{
     testing::{create_test_api, StubAPI, StubConnection, StubRoutingContext},
@@ -21,7 +21,7 @@ use crate::{
     is_cancelled,
     piece_verifier::PieceVerifier,
     proto::{self, Encoder, Header},
-    seeder::Seeder,
+    seeder::{block_request_handler, Seeder},
     tests::temp_file,
     types::{LocalShareInfo, PieceState},
     Retry,
@@ -69,7 +69,10 @@ async fn test_retry_cancel_interrupts_hung_attempt() {
         .expect("retry task must not outlive cancellation")
         .expect("retry task must not panic")
         .expect_err("hung attempt must be interrupted by cancellation");
-    assert!(is_cancelled(&err), "expected a cancellation error, got: {err:?}");
+    assert!(
+        is_cancelled(&err),
+        "expected a cancellation error, got: {err:?}"
+    );
 
     drop(stuck_holder);
 }
@@ -159,7 +162,14 @@ async fn test_transient_dht_write_failure_keeps_seeder_running() {
         ..Default::default()
     })));
 
-    let seeder = Seeder::new(conn, share, verifier.clone()).await.expect("seeder");
+    // The block-request handler registration moved out of the seeder into the
+    // supervisor (Share::start); this test stands in for the supervisor and
+    // registers the handler itself, then hands its channel to the seeder.
+    let (block_req_handler, block_request_rx) = block_request_handler(cancel.child_token());
+    veilnet::Connection::add_update_handler(&conn, block_req_handler);
+    let seeder = Seeder::new(conn, share, verifier.clone(), Arc::new(block_request_rx))
+        .await
+        .expect("seeder");
     let seeder_task = tokio::spawn(seeder.run(cancel.clone(), retry));
 
     // The seeder must register its block-request handler before it can serve.
@@ -204,10 +214,7 @@ async fn test_transient_dht_write_failure_keeps_seeder_running() {
     );
 
     // The seeder must still serve block requests for the verified piece.
-    let block_req = proto::Request::BlockRequest(proto::BlockRequest {
-        piece: 0,
-        block: 0,
-    });
+    let block_req = proto::Request::BlockRequest(proto::BlockRequest { piece: 0, block: 0 });
     let app_call = VeilidAppCall::new(
         None,
         None,
@@ -246,7 +253,120 @@ async fn test_transient_dht_write_failure_keeps_seeder_running() {
         .expect("seeder task must end on cancellation")
         .expect("seeder task must not panic")
         .expect_err("seeder must end with a cancellation error");
-    assert!(is_cancelled(&err), "expected a cancellation error, got: {err:?}");
+    assert!(
+        is_cancelled(&err),
+        "expected a cancellation error, got: {err:?}"
+    );
+}
+
+/// Restarts of a seeder must not poison the piece verifier's handler chain:
+/// every `Seeder::new` subscribes a fresh `PieceStatusNotifier`, and a
+/// restarted task's previous receiver is gone, leaving a dead handler in the
+/// chain. The chain is self-healing — a dead handler's send failure removes it
+/// — so `update_piece` keeps succeeding and statuses keep flowing to the live
+/// seeder across restarts.
+#[tokio::test]
+async fn test_seeder_restart_keeps_piece_statuses_flowing() {
+    // Each restart drops one seeder instance's status receiver; the last
+    // instance stays live to observe statuses flowing through the healed chain.
+    const RESTARTS: usize = 3;
+
+    // One piece of local content to seed.
+    let tf = temp_file(0xa5u8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS);
+    let indexer = Indexer::from_file(tf.path()).await.expect("indexer");
+    let mut index = indexer.index().await.expect("index");
+
+    // A stub connection whose set_dht_value always succeeds and counts writes,
+    // so the live seeder's have-map updates are observable.
+    let temp_dir = TempDir::new().unwrap();
+    let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+    let mut rc = StubRoutingContext::new(StubAPI::new(veilid_api));
+    let successful_writes: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
+    {
+        let successful_writes = successful_writes.clone();
+        rc.set_dht_value = Arc::new(tokio::sync::Mutex::new(
+            move |_key, _subkey, _data, _options| {
+                *successful_writes.lock().unwrap() += 1;
+                Ok(None)
+            },
+        ));
+    }
+    let mut conn = StubConnection::new(rc);
+    conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+    let share = LocalShareInfo {
+        key: RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default()),
+        header: Header::new([0xab; 32], 42, 1, [0xcd; 99].as_slice(), None, None),
+        want_index: index.clone(),
+        want_index_digest: index.digest().expect("index digest"),
+        root: tf.path().parent().unwrap().to_path_buf(),
+    };
+    let verifier = PieceVerifier::new(Arc::new(RwLock::new(index))).await;
+
+    let cancel = CancellationToken::new();
+    // The block-request handler registration lives in the supervisor
+    // (Share::start); stand in for it so the seeder has its channel.
+    let (_block_req_handler, block_request_rx) = block_request_handler(cancel.child_token());
+    let block_request_rx = Arc::new(block_request_rx);
+
+    // "Restart" the seeder RESTARTS times: every construction subscribes a
+    // fresh status notifier, and dropping an instance drops its receiver —
+    // exactly what a task restart does to the verifier's chain.
+    for _ in 0..RESTARTS - 1 {
+        let seeder = Seeder::new(
+            conn.clone(),
+            share.clone(),
+            verifier.clone(),
+            block_request_rx.clone(),
+        )
+        .await
+        .expect("seeder");
+        drop(seeder);
+    }
+    let seeder = Seeder::new(conn, share, verifier.clone(), block_request_rx)
+        .await
+        .expect("seeder");
+    let seeder_task = tokio::spawn(seeder.run(cancel.clone(), Retry::default()));
+
+    // Every update must succeed: the dead notifiers left by the restarts are
+    // removed from the chain instead of poisoning it.
+    for _ in 0..RESTARTS {
+        verifier
+            .update_piece(PieceState {
+                file_index: 0,
+                piece_index: 0,
+                piece_offset: 0,
+                block_count: PIECE_SIZE_BLOCKS,
+                blocks: 0xffffffff,
+            })
+            .await
+            .expect("update piece must succeed across seeder restarts");
+    }
+
+    // Statuses keep flowing: the live seeder writes the verified piece to the
+    // DHT through the healed chain.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if *successful_writes.lock().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the live seeder must keep receiving piece statuses");
+
+    // Cancellation ends the seeder with a cancellation error.
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(5), seeder_task)
+        .await
+        .expect("seeder task must end on cancellation")
+        .expect("seeder task must not panic")
+        .expect_err("seeder must end with a cancellation error");
+    assert!(
+        is_cancelled(&err),
+        "expected a cancellation error, got: {err:?}"
+    );
 }
 
 /// A backoff that records the intervals it hands out and every reset it receives,
@@ -321,12 +441,17 @@ async fn test_backoff_reset_isolated_between_components() {
         let a_attempts = a_attempts.clone();
         let a_exhausted = a_exhausted.clone();
         async move {
-            backoff_retry!(a_cancel, retry_a, {
-                *a_attempts.lock().unwrap() += 1;
-                Err(anyhow::anyhow!("injected transient failure"))?;
-            }, {
-                *a_exhausted.lock().unwrap() += 1;
-            })
+            backoff_retry!(
+                a_cancel,
+                retry_a,
+                {
+                    *a_attempts.lock().unwrap() += 1;
+                    Err(anyhow::anyhow!("injected transient failure"))?;
+                },
+                {
+                    *a_exhausted.lock().unwrap() += 1;
+                }
+            )
         }
     });
     let b_task = tokio::spawn({
@@ -350,9 +475,20 @@ async fn test_backoff_reset_isolated_between_components() {
         .expect("exhausted component must end within a bound")
         .expect("component task must not panic")
         .expect_err("an exhausted window must surface the failure");
-    assert!(!is_cancelled(&err), "exhaustion is not cancellation: {err:?}");
-    assert_eq!(*a_attempts.lock().unwrap(), 1, "A drew exactly one interval");
-    assert_eq!(*a_exhausted.lock().unwrap(), 1, "A's exhausted path ran once");
+    assert!(
+        !is_cancelled(&err),
+        "exhaustion is not cancellation: {err:?}"
+    );
+    assert_eq!(
+        *a_attempts.lock().unwrap(),
+        1,
+        "A drew exactly one interval"
+    );
+    assert_eq!(
+        *a_exhausted.lock().unwrap(),
+        1,
+        "A's exhausted path ran once"
+    );
     assert_eq!(*a.resets.lock().unwrap(), 1, "A's window was reset once");
     assert_eq!(
         *a.drawn.lock().unwrap(),
