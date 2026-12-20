@@ -19,6 +19,8 @@ use veilnet::connection::{
 use crate::{
     content_addressable::ContentAddressable,
     is_cancelled,
+    piece_leases::{LeaseManagerConfig, PieceLeaseManager},
+    piece_map::PieceMap,
     piece_verifier::PieceVerifier,
     proto::{self, Encoder, Header},
     seeder::{block_request_handler, Seeder},
@@ -518,4 +520,49 @@ async fn test_backoff_reset_isolated_between_components() {
         ],
         "B's intervals are its own, untouched by A's exhaustion"
     );
+}
+
+/// A fetch task that dies holding a lease must not strand its piece: the lease
+/// expires, and expiry-based reclamation returns the piece to the wanted set
+/// within the cleanup interval, so the next lease request re-acquires it instead
+/// of the fetcher waiting in `Fetching` forever.
+#[tokio::test]
+async fn test_stranded_lease_reclaimed() {
+    let config = LeaseManagerConfig {
+        lease_duration: Duration::from_millis(50),
+        cleanup_interval: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let mut manager = PieceLeaseManager::new(config);
+
+    let mut wanted = PieceMap::new();
+    wanted.set(0);
+    manager.set_wanted_pieces(&wanted).await;
+    let peer_key = RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default());
+    let mut have_map = PieceMap::new();
+    have_map.set(0);
+    manager.add_peer(&peer_key, &have_map).await;
+
+    // A fetch task acquires a lease and then dies holding it: the lease is never
+    // released, stranding piece 0 in `active_leases` — no longer wanted, no
+    // longer fetched.
+    let lease = manager
+        .acquire_lease(&peer_key)
+        .await
+        .expect("lease for the wanted piece");
+    assert_eq!(lease.piece_index(), 0);
+    assert_eq!(manager.active_leases_count().await, 1);
+    assert_eq!(manager.wanted_pieces_count().await, 0);
+    drop(lease);
+
+    // Once the lease has expired, the next lease request reclaims it: the piece
+    // is back in `wanted` and is handed out again.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reclaimed = manager
+        .acquire_lease(&peer_key)
+        .await
+        .expect("stranded piece must be reclaimed after its lease expires");
+    assert_eq!(reclaimed.piece_index(), 0);
+    assert_eq!(manager.active_leases_count().await, 1);
+    assert_eq!(manager.wanted_pieces_count().await, 0);
 }

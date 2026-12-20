@@ -504,7 +504,24 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
                                     continue;
                                 }
                                 Err(err) => {
-                                    self.piece_lease_manager.release_piece(lease.piece_index(), CompletionResult::Failure(FailureReason::NetworkError)).await?;
+                                    // After expiry reclamation this release can
+                                    // fail with LeaseNotFound: the piece is
+                                    // already back in `wanted`, so log it and
+                                    // let the fetch loop restart the pool rather
+                                    // than ending the pool on a stale lease.
+                                    if let Err(release_err) = self.piece_lease_manager
+                                        .release_piece(
+                                            lease.piece_index(),
+                                            CompletionResult::Failure(FailureReason::NetworkError),
+                                        )
+                                        .await
+                                    {
+                                        warn!(
+                                            ?release_err,
+                                            piece_index = lease.piece_index(),
+                                            "failed to release lease after fetch failure"
+                                        );
+                                    }
                                     return Err(err);
                                 }
                             }
