@@ -96,6 +96,28 @@ struct Binaries {
     fetcher: Provenance,
 }
 
+/// The opt-in per-run log directory: when `STIGMERGE_E2E_LOG_DIR` is set to
+/// a non-empty value, per-run process logs go there (named with the run
+/// index, so runs in one batch do not clobber each other) instead of the
+/// per-run temp dirs that are deleted when the runner exits. Unset or empty
+/// leaves the default behavior unchanged.
+fn run_log_dir() -> Option<PathBuf> {
+    match std::env::var("STIGMERGE_E2E_LOG_DIR") {
+        Ok(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => None,
+    }
+}
+
+/// The log file path for one process log: under the run's temp dir by
+/// default, or under `STIGMERGE_E2E_LOG_DIR` (named `run<index>-<name>`) when
+/// the override is active.
+fn log_path_for(run_index: usize, temp_dir: &Path, name: &str) -> PathBuf {
+    run_log_dir().map_or_else(
+        || temp_dir.join(name),
+        |dir| dir.join(format!("run{run_index}-{name}")),
+    )
+}
+
 /// Run the configured batch of runs, writing one record per run.
 ///
 /// Returns the batch summary. Setup failures (missing binaries, a bad
@@ -103,6 +125,10 @@ struct Binaries {
 /// failures are recorded and counted, not fatal.
 pub async fn run(config: &Config) -> Result<Summary> {
     validate_config(config)?;
+    if let Some(dir) = run_log_dir() {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create log override directory {}", dir.display()))?;
+    }
     let mut summary = Summary::new(config.runs);
     let mut sink = RecordSink::new(config.records.as_deref())?;
 
@@ -476,7 +502,7 @@ async fn seed_fetch_run_body(
     let expected_digest = provenance::sha256_file(&testfile)?;
 
     let seed_state_dir = seed_dir.path().join("state");
-    let seed_log = seed_dir.path().join("seed.log");
+    let seed_log = log_path_for(run_index, seed_dir.path(), "seed.log");
     let seeder_idx = pool.spawn(
         &config.seeder_bin,
         seed_dir.path(),
@@ -523,7 +549,7 @@ async fn seed_fetch_run_body(
     };
 
     let fetch_state_dir = fetch_dir.path().join("state");
-    let fetch_log = fetch_dir.path().join("fetch.log");
+    let fetch_log = log_path_for(run_index, fetch_dir.path(), "fetch.log");
     let fetcher_idx = pool.spawn(
         &config.fetcher_bin,
         fetch_dir.path(),
@@ -620,7 +646,7 @@ async fn upgrade_run_body(
     let expected_digest = provenance::sha256_file(&testfile)?;
 
     let seed_state_dir = seed_dir.path().join("state");
-    let old_seed_log = seed_dir.path().join("old_seed.log");
+    let old_seed_log = log_path_for(run_index, seed_dir.path(), "old_seed.log");
     let old_seeder_idx = pool.spawn(
         old_binary,
         seed_dir.path(),
@@ -672,7 +698,7 @@ async fn upgrade_run_body(
 
     // The fetcher binary re-seeds in place (it stays resident so the fetch
     // has a seeder) and fetches, like the upgrade script's new binary.
-    let new_seed_log = seed_dir.path().join("new_seed.log");
+    let new_seed_log = log_path_for(run_index, seed_dir.path(), "new_seed.log");
     let new_seeder_idx = pool.spawn(
         &config.fetcher_bin,
         seed_dir.path(),
@@ -681,7 +707,7 @@ async fn upgrade_run_body(
         &new_seed_log,
     )?;
     let fetch_state_dir = fetch_dir.path().join("state");
-    let fetch_log = fetch_dir.path().join("fetch.log");
+    let fetch_log = log_path_for(run_index, fetch_dir.path(), "fetch.log");
     let fetcher_idx = pool.spawn(
         &config.fetcher_bin,
         fetch_dir.path(),
