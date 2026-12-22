@@ -364,6 +364,8 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
         let conn = self.conn.clone();
         let share_for_task = share.clone();
         let verifier_for_task = piece_verifier.clone();
+        let events_tx = self.events_tx.clone();
+        let seed_mode = matches!(self.mode, Mode::Seed { .. });
         self.spawn_supervised(
             "seeder",
             Arc::new(move || {
@@ -372,9 +374,26 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                 let verifier = verifier_for_task.clone();
                 let block_request_rx = block_request_rx.clone();
                 let seeder_handler_token = seeder_handler_token.clone();
+                let events_tx = events_tx.clone();
                 Box::pin(async move {
                     let seeder =
                         seeder::Seeder::new(conn, share, verifier, block_request_rx).await?;
+                    if seed_mode {
+                        // Verify all pieces to mark them as available for
+                        // seeding. This runs inside the seeder task, after
+                        // `Seeder::new` subscribed to the piece verifier:
+                        // the verifier delivers a completed piece only to
+                        // handlers subscribed at that instant, so a loop run
+                        // here before the task was first polled would strand
+                        // those pieces and leave fetchers on an empty have map.
+                        seeder.verify_all_pieces().await?;
+                        // A lost event must not end the seeder: the event is
+                        // UI state, and a send failure here would restart the
+                        // whole task through the factory.
+                        if let Err(err) = events_tx.send(Event::SeederAvailable) {
+                            warn!(?err, "send SeederAvailable event");
+                        }
+                    }
                     seeder.run(seeder_handler_token, Retry::default()).await
                 })
             }),
@@ -382,21 +401,9 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
 
         match &self.mode {
             Mode::Seed { .. } => {
-                // Verify all pieces to mark them as available for seeding
-                for (piece_index, piece) in index.payload().pieces().iter().enumerate() {
-                    for block_index in 0..piece.block_count() {
-                        let piece_state = stigmerge_peer::types::PieceState::new(
-                            0,
-                            piece_index,
-                            0,
-                            piece.block_count(),
-                            block_index,
-                        );
-                        piece_verifier.update_piece(piece_state).await?;
-                    }
-                }
-
-                self.events_tx.send(Event::SeederAvailable)?;
+                // The verify loop and the SeederAvailable event moved into the
+                // seeder factory above, so they run only after the seeder
+                // task subscribed to the piece verifier.
             }
             Mode::Fetch { .. } => {
                 if remote_shares.is_empty() {

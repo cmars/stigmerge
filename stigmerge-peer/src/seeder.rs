@@ -22,7 +22,7 @@ use crate::{
     piece_verifier::{PieceStatus, PieceStatusNotifier, PieceVerifier},
     proto::{self, BlockRequest, Decoder},
     record::StableHaveMap,
-    types::LocalShareInfo,
+    types::{LocalShareInfo, PieceState},
     Result, Retry,
 };
 
@@ -53,7 +53,9 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
     /// Construct the seeder. The block-request update handler is created by
     /// [`block_request_handler`] and registered on the connection once by
     /// `Share::start`; restarting the seeder task reuses the same channel, so
-    /// restarts never stack update handlers.
+    /// restarts never stack update handlers. The have map is loaded from the
+    /// record before the first status arrives, so a restarted seeder resumes
+    /// from the pieces it published before instead of starting empty.
     pub async fn new(
         mut conn: C,
         share: LocalShareInfo,
@@ -63,7 +65,8 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
         let (status_handler, verified_rx) = PieceStatusNotifier::new();
         verifier.subscribe(Box::new(status_handler)).await;
 
-        let have_map = StableHaveMap::new_local(&mut conn, &share.want_index).await?;
+        let mut have_map = StableHaveMap::new_local(&mut conn, &share.want_index).await?;
+        have_map.load_existing(&mut conn).await?;
 
         Ok(Seeder {
             verifier,
@@ -72,6 +75,35 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
             block_request_rx,
             inner: Arc::new(Mutex::new(SeederInner::new(conn, share))),
         })
+    }
+
+    /// Verify every piece of the seeded content and feed the results to the
+    /// piece verifier. The caller must run this only after [`Seeder::new`]
+    /// subscribed: the verifier delivers a completed piece only to handlers
+    /// subscribed at that instant, so pieces verified earlier would be recorded
+    /// but never reach the seeder's have map, stranding fetchers on an empty
+    /// map. Re-running it on a task restart is safe: verification is
+    /// idempotent, and [`StableHaveMap::sync`] skips a write that would not
+    /// change the published map.
+    #[instrument(skip_all, err)]
+    pub async fn verify_all_pieces(&self) -> Result<()> {
+        let pieces = self
+            .inner
+            .lock()
+            .await
+            .share
+            .want_index
+            .payload()
+            .pieces()
+            .clone();
+        for (piece_index, piece) in pieces.iter().enumerate() {
+            for block_index in 0..piece.block_count() {
+                let piece_state =
+                    PieceState::new(0, piece_index, 0, piece.block_count(), block_index);
+                self.verifier.update_piece(piece_state).await?;
+            }
+        }
+        Ok(())
     }
 
     #[instrument(skip_all, err)]

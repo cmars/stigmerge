@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use backoff::{backoff::Backoff, ExponentialBackoff};
-use stigmerge_fileindex::{Indexer, BLOCK_SIZE_BYTES, PIECE_SIZE_BLOCKS};
+use stigmerge_fileindex::{Index, Indexer, BLOCK_SIZE_BYTES, PIECE_SIZE_BLOCKS};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use veilid_core::{
-    BareRecordKey, BareRouteId, OperationId, RecordKey, RouteId, VeilidAPIError, VeilidAppCall,
-    CRYPTO_KIND_VLD0,
+    BareRecordKey, BareRouteId, DHTSchema, OperationId, RecordKey, RouteId, ValueData,
+    VeilidAPIError, VeilidAppCall, CRYPTO_KIND_VLD0,
 };
 use veilnet::connection::{
     testing::{create_test_api, StubAPI, StubConnection, StubRoutingContext},
@@ -19,18 +19,43 @@ use veilnet::connection::{
 
 use crate::{
     content_addressable::ContentAddressable,
+    fetcher::{Fetcher, Status},
     index_digest_mismatch, is_cancelled,
     peer_gossip::{advertise_peer_handler, PeerGossip},
     piece_leases::{LeaseManagerConfig, PieceLeaseManager},
     piece_map::PieceMap,
     piece_verifier::PieceVerifier,
-    proto::{self, Encoder, Header},
+    proto::{self, Decoder, Encoder, HaveMapRef, Header},
     seeder::{block_request_handler, Seeder},
     share_resolver::{ShareNotifier, ShareResolver},
     tests::{stub_share_reads, temp_file},
     types::{LocalShareInfo, PieceState},
     Retry,
 };
+
+/// ValueData has no public constructor: populate a scratch record on the real
+/// test node and read the value back, so stub closures can serve synthetic
+/// record content.
+async fn roundtrip_value(
+    real_rc: &veilid_core::RoutingContext,
+    rc: &StubRoutingContext,
+    bytes: Vec<u8>,
+) -> ValueData {
+    let scratch = rc
+        .create_dht_record(CRYPTO_KIND_VLD0, DHTSchema::dflt(1).unwrap(), None)
+        .await
+        .expect("scratch record")
+        .key();
+    real_rc
+        .set_dht_value(scratch.clone(), 0, bytes, None)
+        .await
+        .expect("set scratch value");
+    real_rc
+        .get_dht_value(scratch, 0, false)
+        .await
+        .expect("get scratch value")
+        .expect("local DHT value")
+}
 
 /// A stub API call that never completes must not hang the retry task: when the
 /// cancel token fires, `backoff_retry!` interrupts the in-flight attempt and
@@ -109,6 +134,10 @@ async fn test_transient_dht_write_failure_keeps_seeder_running() {
         }));
     }
     let mut rc = StubRoutingContext::new(api);
+
+    // The seeder loads any previously published piece map on construction; this
+    // fixture seeds fresh content, so the record read returns nothing.
+    rc.get_dht_value = Arc::new(tokio::sync::Mutex::new(|_key, _subkey, _| Ok(None)));
 
     let set_dht_calls: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
     let successful_writes: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
@@ -286,6 +315,9 @@ async fn test_seeder_restart_keeps_piece_statuses_flowing() {
     let temp_dir = TempDir::new().unwrap();
     let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
     let mut rc = StubRoutingContext::new(StubAPI::new(veilid_api));
+    // The seeder loads any previously published piece map on construction; every
+    // restart in this test opens a record with nothing published yet.
+    rc.get_dht_value = Arc::new(tokio::sync::Mutex::new(|_key, _subkey, _| Ok(None)));
     let successful_writes: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
     {
         let successful_writes = successful_writes.clone();
@@ -727,5 +759,460 @@ async fn test_index_digest_mismatch_rejects_peer() {
     assert!(
         app_messages.lock().unwrap().is_empty(),
         "a peer offering different content must not be chased"
+    );
+}
+
+/// The have map must survive the subscription race that stranded fetchers in
+/// T9: every piece update lands before the seeder subscribes — the old
+/// `Share::start` verify loop ran in the same task before the seeder was first
+/// polled — and the verifier delivers a completed piece only to handlers
+/// subscribed at that instant. The production ordering constructs the seeder
+/// (which subscribes), re-verifies every piece, and only then runs; the
+/// re-verification must still publish every piece. Neutralizing the
+/// re-verification strands the map empty and this test fails.
+#[tokio::test]
+async fn test_seeder_republishes_pieces_verified_before_subscription() {
+    // Two pieces of local content to seed.
+    let tf = temp_file(0xa5u8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS * 2);
+    let indexer = Indexer::from_file(tf.path()).await.expect("indexer");
+    let mut index = indexer.index().await.expect("index");
+    let n_pieces = index.payload().pieces().len();
+
+    let share = LocalShareInfo {
+        key: RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default()),
+        header: Header::new([0xab; 32], 42, 1, [0xcd; 99].as_slice(), None, None),
+        want_index: index.clone(),
+        want_index_digest: index.digest().expect("index digest"),
+        root: tf.path().parent().unwrap().to_path_buf(),
+    };
+    let verifier = PieceVerifier::new(Arc::new(RwLock::new(index))).await;
+
+    // Reproduce the race: every piece update lands before the seeder
+    // subscribes, exactly as Share::start's verify loop did. These statuses
+    // are recorded but never delivered — no handler exists yet.
+    for (piece_index, piece) in share.want_index.payload().pieces().iter().enumerate() {
+        for block_index in 0..piece.block_count() {
+            verifier
+                .update_piece(PieceState::new(
+                    0,
+                    piece_index,
+                    0,
+                    piece.block_count(),
+                    block_index,
+                ))
+                .await
+                .expect("update piece");
+        }
+    }
+
+    // A stub connection that records every have-map write and serves a fresh
+    // (empty) record on construction reads.
+    let temp_dir = TempDir::new().unwrap();
+    let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+    let mut rc = StubRoutingContext::new(StubAPI::new(veilid_api));
+    rc.get_dht_value = Arc::new(tokio::sync::Mutex::new(|_key, _subkey, _| Ok(None)));
+    let writes = Arc::new(std::sync::Mutex::new(Vec::<(u32, Vec<u8>)>::new()));
+    {
+        let writes = writes.clone();
+        rc.set_dht_value = Arc::new(tokio::sync::Mutex::new(
+            move |_key, subkey, data: Vec<u8>, _options| {
+                writes.lock().unwrap().push((subkey, data.clone()));
+                Ok(None)
+            },
+        ));
+    }
+    let mut conn = StubConnection::new(rc);
+    conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+    // The production ordering: construct the seeder (which subscribes), then
+    // re-verify every piece, then run.
+    let cancel = CancellationToken::new();
+    let (_block_req_handler, block_request_rx) = block_request_handler(cancel.child_token());
+    let seeder = Seeder::new(conn, share, verifier.clone(), Arc::new(block_request_rx))
+        .await
+        .expect("seeder");
+    seeder
+        .verify_all_pieces()
+        .await
+        .expect("verify all pieces");
+    let seeder_task = tokio::spawn(seeder.run(cancel.clone(), Retry::default()));
+
+    // The re-verification reaches the subscribed seeder: the published map
+    // must carry every piece. Poll until the last write holds them all, since
+    // the per-piece syncs land one at a time.
+    let published = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let complete = writes
+                .lock()
+                .unwrap()
+                .last()
+                .map(|(_, data)| {
+                    let map = PieceMap::from(data.as_slice());
+                    (0..n_pieces).all(|piece_index| map.get(piece_index as u32))
+                })
+                .unwrap_or(false);
+            if complete {
+                return writes.lock().unwrap().last().expect("write").1.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the seeder must publish a have map holding every piece");
+    let published_map = PieceMap::from(published.as_slice());
+    for piece_index in 0..n_pieces {
+        assert!(
+            published_map.get(piece_index as u32),
+            "piece {piece_index} must be in the published have map"
+        );
+    }
+
+    // Cancellation ends the seeder with a cancellation error.
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(5), seeder_task)
+        .await
+        .expect("seeder task must end on cancellation")
+        .expect("seeder task must not panic")
+        .expect_err("seeder must end with a cancellation error");
+    assert!(
+        is_cancelled(&err),
+        "expected a cancellation error, got: {err:?}"
+    );
+}
+
+/// A restarted seeder must resume from the piece map it published before:
+/// `Seeder::new` loads the existing record, so a fetcher that already relies on
+/// a published piece keeps being served across a restart. A fresh seeder with
+/// nothing published starts empty and serves nothing.
+#[tokio::test]
+async fn test_restarted_seeder_serves_previously_published_pieces() {
+    // One piece of local content to seed.
+    let tf = temp_file(0xa5u8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS);
+    let indexer = Indexer::from_file(tf.path()).await.expect("indexer");
+    let mut index = indexer.index().await.expect("index");
+
+    let temp_dir = TempDir::new().unwrap();
+    let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+    let real_rc = veilid_api.routing_context().unwrap();
+    let mut api = StubAPI::new(veilid_api);
+    // Capture the seeder's block-request replies so the test can observe them.
+    let replies = Arc::new(std::sync::Mutex::new(vec![]));
+    {
+        let replies = replies.clone();
+        api.app_call_reply = Arc::new(tokio::sync::Mutex::new(move |call_id, message| {
+            replies.lock().unwrap().push((call_id, message));
+            Ok(())
+        }));
+    }
+    let mut rc = StubRoutingContext::new(api);
+    rc.set_dht_value =
+        Arc::new(tokio::sync::Mutex::new(|_key, _subkey, _data, _options| Ok(None)));
+    // The published piece map a seeder finds on its record: `None` stands for
+    // a record with nothing published yet. The test flips it between phases.
+    let published: Arc<std::sync::Mutex<Option<ValueData>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    {
+        let published = published.clone();
+        rc.get_dht_value = Arc::new(tokio::sync::Mutex::new(move |_key, _subkey, _watch| {
+            Ok(published.lock().unwrap().clone())
+        }));
+    }
+    // The map a previous seeder published: piece 0.
+    let published_value = roundtrip_value(&real_rc, &rc, vec![0b1]).await;
+
+    let mut conn = StubConnection::new(rc);
+    conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+    let share = LocalShareInfo {
+        key: RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default()),
+        header: Header::new([0xab; 32], 42, 1, [0xcd; 99].as_slice(), None, None),
+        want_index: index.clone(),
+        want_index_digest: index.digest().expect("index digest"),
+        root: tf.path().parent().unwrap().to_path_buf(),
+    };
+    let verifier = PieceVerifier::new(Arc::new(RwLock::new(index))).await;
+    let cancel = CancellationToken::new();
+    let (block_req_handler, block_request_rx) = block_request_handler(cancel.child_token());
+    let block_request_rx = Arc::new(block_request_rx);
+
+    let block_req = proto::Request::BlockRequest(proto::BlockRequest { piece: 0, block: 0 });
+    let app_call = VeilidAppCall::new(
+        None,
+        None,
+        block_req.encode().expect("encode block request"),
+        OperationId::from(42u64),
+    );
+
+    // Phase A: a fresh seeder finds nothing published and serves no blocks.
+    let a_cancel = cancel.child_token();
+    let seeder_a = Seeder::new(
+        conn.clone(),
+        share.clone(),
+        verifier.clone(),
+        block_request_rx.clone(),
+    )
+    .await
+    .expect("seeder");
+    let seeder_a_task = tokio::spawn(seeder_a.run(a_cancel.clone(), Retry::default()));
+    block_req_handler.app_call(&app_call);
+    let (_, reply) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(reply) = replies.lock().unwrap().first().cloned() {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fresh seeder must reply to the block request");
+    assert!(
+        reply.is_empty(),
+        "a fresh seeder with nothing published must not serve blocks"
+    );
+    a_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), seeder_a_task)
+        .await
+        .expect("fresh seeder task must end on cancellation")
+        .expect("fresh seeder task must not panic")
+        .expect_err("fresh seeder must end with a cancellation error");
+    replies.lock().unwrap().clear();
+
+    // Phase B: the restarted seeder loads the published map and serves the
+    // piece fetchers already rely on.
+    *published.lock().unwrap() = Some(published_value.clone());
+    let seeder_b = Seeder::new(conn, share, verifier.clone(), block_request_rx)
+        .await
+        .expect("restarted seeder");
+    let seeder_b_task = tokio::spawn(seeder_b.run(cancel.clone(), Retry::default()));
+    block_req_handler.app_call(&app_call);
+    let (call_id, reply) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(reply) = replies.lock().unwrap().first().cloned() {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the restarted seeder must reply to the block request");
+    assert_eq!(call_id, OperationId::from(42u64));
+    assert_eq!(reply.len(), BLOCK_SIZE_BYTES);
+    assert!(reply.iter().all(|&b| b == 0xa5));
+
+    // Cancellation ends the restarted seeder with a cancellation error.
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(5), seeder_b_task)
+        .await
+        .expect("restarted seeder task must end on cancellation")
+        .expect("restarted seeder task must not panic")
+        .expect_err("restarted seeder must end with a cancellation error");
+    assert!(
+        is_cancelled(&err),
+        "expected a cancellation error, got: {err:?}"
+    );
+}
+
+/// A fetcher must complete when the peer's have map completes: the first
+/// resolve offers only piece 0, so the pool fetches piece 0 and then stalls on
+/// `NoMatchingPieces`. Once the peer publishes piece 1 and the share is
+/// re-resolved, the fetcher reads the fresh map, fetches the missing piece, and
+/// the index completes — the recovery path must not serve a stale map.
+#[tokio::test]
+async fn test_fetcher_completes_when_have_map_completes() {
+    // Two pieces of remote content; the fetcher has nothing locally.
+    let remote_file = temp_file(0xa5u8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS * 2);
+    let indexer = Indexer::from_file(remote_file.path())
+        .await
+        .expect("indexer");
+    let mut remote_index = indexer.index().await.expect("index");
+    let n_pieces = remote_index.payload().pieces().len();
+    assert_eq!(n_pieces, 2, "the fixture must offer two pieces");
+    let want_index_digest = remote_index.digest().expect("index digest");
+    let content = vec![0xa5u8; BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS * 2];
+
+    // Local fetch destination: empty, so the fetcher wants every block.
+    let fetch_dir = TempDir::new().unwrap();
+    let local_index = Index::new(
+        fetch_dir.path().to_path_buf(),
+        remote_index.payload().clone(),
+        remote_index.files().clone(),
+    );
+
+    let temp_dir = TempDir::new().unwrap();
+    let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+    let real_rc = veilid_api.routing_context().unwrap();
+    let mut api = StubAPI::new(veilid_api);
+    api.import_remote_private_route = Arc::new(std::sync::Mutex::new(|_route_data| {
+        Ok(RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0u8; 32])))
+    }));
+    let mut rc = StubRoutingContext::new(api);
+
+    // Serve the share's header, index, and a swappable have map from local
+    // records: the test flips the have map's value between resolves.
+    let share_record = rc
+        .create_dht_record(CRYPTO_KIND_VLD0, DHTSchema::dflt(2).unwrap(), None)
+        .await
+        .expect("share record")
+        .key();
+    let have_record = rc
+        .create_dht_record(CRYPTO_KIND_VLD0, DHTSchema::dflt(1).unwrap(), None)
+        .await
+        .expect("have record")
+        .key();
+    let index_bytes = remote_index.encode().expect("encode index");
+    let mut header = Header::from_index(&remote_index, &index_bytes, &[0xde, 0xad, 0xbe, 0xef]);
+    header.set_have_map(HaveMapRef::new(have_record.clone(), 1));
+    let values: Arc<
+        std::sync::Mutex<std::collections::HashMap<(RecordKey, u32), ValueData>>,
+    > = Arc::new(std::sync::Mutex::new(
+        [
+            (
+                (share_record.clone(), 0),
+                roundtrip_value(&real_rc, &rc, header.encode().expect("encode header")).await,
+            ),
+            (
+                (share_record.clone(), 1),
+                roundtrip_value(&real_rc, &rc, index_bytes.clone()).await,
+            ),
+            (
+                (have_record.clone(), 0),
+                roundtrip_value(&real_rc, &rc, vec![0b1]).await,
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    let have_full = roundtrip_value(&real_rc, &rc, vec![0b11]).await;
+    {
+        let values = values.clone();
+        rc.get_dht_value = Arc::new(tokio::sync::Mutex::new(move |key: RecordKey, subkey, _| {
+            Ok(values.lock().unwrap().get(&(key, subkey)).cloned())
+        }));
+    }
+    rc.watch_dht_values = Arc::new(tokio::sync::Mutex::new(|_key, _range, _options, _handler| {
+        Ok(true)
+    }));
+
+    // Serve block requests from the local content.
+    {
+        let content = content.clone();
+        rc.app_call = Arc::new(tokio::sync::Mutex::new(move |_target, message: Vec<u8>| {
+            match proto::Request::decode(&message) {
+                Ok(proto::Request::BlockRequest(block_req)) => {
+                    let offset = (block_req.piece as usize) * PIECE_SIZE_BLOCKS * BLOCK_SIZE_BYTES
+                        + (block_req.block as usize) * BLOCK_SIZE_BYTES;
+                    Ok(content[offset..offset + BLOCK_SIZE_BYTES].to_vec())
+                }
+                Ok(_) => Ok(vec![]),
+                Err(_) => Ok(vec![]),
+            }
+        }));
+    }
+    let mut conn = StubConnection::new(rc);
+    conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+    let verifier = PieceVerifier::new(Arc::new(RwLock::new(local_index.clone()))).await;
+    let local_share = LocalShareInfo {
+        key: RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default()),
+        header: Header::new([0xab; 32], 42, 1, [0xcd; 99].as_slice(), None, None),
+        want_index: local_index,
+        want_index_digest,
+        root: fetch_dir.path().to_path_buf(),
+    };
+    let resolver = ShareResolver::new_task(conn.clone(), fetch_dir.path(), want_index_digest);
+
+    // First resolve: the peer offers only piece 0.
+    let remote_share = resolver
+        .add_share(&share_record)
+        .await
+        .expect("resolve share");
+    assert!(remote_share.have_map.get(0), "the fixture must offer piece 0");
+    assert!(
+        !remote_share.have_map.get(1),
+        "the fixture must not offer piece 1 yet"
+    );
+
+    // The fetcher starts from the resolved share, as production does.
+    let fetcher =
+        Fetcher::new(conn, local_share, verifier.clone(), resolver.clone(), vec![remote_share])
+            .await;
+    let status_rx = fetcher.subscribe_fetcher_status();
+    let cancel = CancellationToken::new();
+    let fetcher_task = tokio::spawn(fetcher.run(cancel.clone(), Retry::default()));
+
+    // Production resolves each share key after spawning the fetcher, which
+    // registers the peer's have map with the lease manager; mirror that so the
+    // pool can acquire leases (the fetch loop does not seed peers itself).
+    resolver
+        .add_share(&share_record)
+        .await
+        .expect("prime share");
+
+    // Wait for planning: the fetcher wants every block and is fetching.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Status::FetchProgress { .. } = &*status_rx.borrow() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fetcher must reach the fetching state");
+
+    // Piece 0 fetches and verifies; the pool then stalls on the partial map.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Status::FetchProgress {
+                verify_position, ..
+            } = &*status_rx.borrow()
+            {
+                if *verify_position >= 1 {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fetcher must fetch and verify piece 0 from the partial map");
+
+    // The peer publishes piece 1; re-resolving reads the fresh map.
+    values
+        .lock()
+        .unwrap()
+        .insert((have_record.clone(), 0), have_full.clone());
+    resolver
+        .add_share(&share_record)
+        .await
+        .expect("re-resolve share");
+
+    // The fetcher reads the fresh map, fetches the missing piece, and the
+    // index completes.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Status::FetchProgress {
+                verify_position, ..
+            } = &*status_rx.borrow()
+            {
+                if *verify_position >= n_pieces as u64 {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fetcher must complete when the have map completes");
+
+    // Cancellation ends the completed fetcher normally.
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), fetcher_task)
+        .await
+        .expect("fetcher task must end on cancellation")
+        .expect("fetcher task must not panic");
+    assert!(
+        result.is_ok(),
+        "a completed fetcher must end normally, got: {result:?}"
     );
 }

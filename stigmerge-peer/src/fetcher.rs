@@ -392,7 +392,15 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                     };
                     share_tasks.remove(&remote_share_key);
 
+                    // Re-resolving reads the peer's current have map (the
+                    // resolver does not serve a cached share). Register it
+                    // before the restarted pool asks for leases, so the pool
+                    // does not race the resolver's notification back through
+                    // the fetch loop with a stale or missing map.
                     let remote_share = self.share_resolver.add_share(&remote_share_key).await?;
+                    self.piece_lease_manager
+                        .add_peer(&remote_share.key, &remote_share.have_map)
+                        .await;
                     let pool = FetchPool::new(FetchPoolParams {
                         conn: self.conn.clone(),
                         local_share: self.share.clone(),
