@@ -285,14 +285,30 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                 share_announcer::dead_routes_update_handler(announcer_handler_token.clone());
             self.conn.add_update_handler(dead_routes_handler);
             let dead_routes_rx = Arc::new(dead_routes_rx);
-            let share_announcer = share_announcer::ShareAnnouncer::new(
-                announcer_handler_token.clone(),
-                Retry::default(),
-                self.conn.clone(),
-                index.clone(),
-                dead_routes_rx.clone(),
-            )
-            .await?;
+            let share_announcer =
+                match share_announcer::ShareAnnouncer::new(
+                    announcer_handler_token.clone(),
+                    Retry::default(),
+                    self.conn.clone(),
+                    index.clone(),
+                    dead_routes_rx.clone(),
+                )
+                .await
+                {
+                    Ok(share_announcer) => share_announcer,
+                    Err(err) => {
+                        // The process is exiting on this error: record it
+                        // before propagating, so the captured log holds the
+                        // failing step even though startup ends here.
+                        error!(?err, "failed to construct share announcer");
+                        // A failed startup is fatal: cancel the token so the
+                        // app's ctrl-c handler unblocks, the connection
+                        // closes, and the process exits with this error
+                        // instead of hanging at the handler await.
+                        cancel.cancel();
+                        return Err(err);
+                    }
+                };
             let share_info = share_announcer.share_info().await;
             debug!(key = ?share_info.key, index_digest = hex::encode(share_info.want_index_digest));
             let conn = self.conn.clone();
@@ -681,14 +697,16 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
     use stigmerge_peer::{classify, Failure};
     use tokio_util::sync::CancellationToken;
-    use veilid_core::VeilidAPIError;
-    use veilnet::connection::testing::{
-        create_test_api, StubAPI, StubConnection, StubRoutingContext,
+    use tracing_subscriber::fmt::MakeWriter;
+    use veilid_core::{BareRouteId, RouteId, VeilidAPIError, VeilidRouteChange, CRYPTO_KIND_VLD0};
+    use veilnet::connection::{
+        testing::{create_test_api, StubAPI, StubConnection, StubRoutingContext},
+        UpdateHandler,
     };
 
     /// An error the T1 classification treats as recoverable: the supervisor
@@ -712,6 +730,69 @@ mod tests {
             StubConnection::new(StubRoutingContext::new(StubAPI::new(veilid_api))),
             dir,
         )
+    }
+
+    /// A stub connection whose announcer construction fails permanently:
+    /// route creation fails with `VeilidAPIError::Shutdown`, which `?` carries
+    /// into the error chain un-wrapped, so `classify` sees it as Permanent and
+    /// construction propagates instead of retrying — the Mode A startup
+    /// failure. The record constructors before it run against the real test
+    /// node, with the DHT value hooks stubbed as `test_announce` does.
+    async fn failing_stub_connection(tag: &str) -> (StubConnection, std::path::PathBuf) {
+        let dir = std::env::temp_dir()
+            .join(format!("stigmerge-modeA-conn-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let veilid_api = create_test_api(&dir).await.expect("veilid test api");
+        let mut api = StubAPI::new(veilid_api);
+        api.new_custom_private_route = Arc::new(tokio::sync::Mutex::new(|_, _, _| {
+            Err(VeilidAPIError::Shutdown)
+        }));
+        let mut routing_context = StubRoutingContext::new(api);
+        routing_context.set_dht_value = Arc::new(tokio::sync::Mutex::new(
+            |_key: RecordKey, _subkey, _data, _options| Ok(None),
+        ));
+        routing_context.get_dht_value = Arc::new(tokio::sync::Mutex::new(
+            |_key: RecordKey, _subkey, _force_refresh| Ok(None),
+        ));
+        let mut conn = StubConnection::new(routing_context);
+        conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+        (conn, dir)
+    }
+
+    /// A small real file for Seed-mode startup: `Share::start` indexes the
+    /// file before it constructs the announcer, so the test needs a file that
+    /// indexes cleanly.
+    fn seed_file(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("stigmerge-modeA-seed-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("payload.bin");
+        std::fs::write(&path, vec![0xa5u8; 4096]).expect("write seed file");
+        path
+    }
+
+    /// Capture tracing output emitted inside a test scope, so a test can
+    /// assert which events fired.
+    #[derive(Clone)]
+    struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for CaptureWriter {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
     }
 
     /// A supervised task that fails with a Transient error is restarted through
@@ -849,5 +930,120 @@ mod tests {
             vec![1; PANIC_FAILURES + 1]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Mode A: when announcer construction fails, `Share::start` returns `Err`
+    /// and the error path cancels the token, so the app's exit machinery
+    /// (the ctrl-c handler awaiting the token, then closing the connection)
+    /// completes instead of hanging. The test mirrors `App::run`: a task
+    /// selects on the token and closes the connection, exactly as the
+    /// ctrl-c handler does; on a revert the handler never unblocks and the
+    /// timeout fails the test instead of the process hanging.
+    #[tokio::test]
+    async fn test_failed_start_cancels_token_so_exit_path_completes() {
+        let (mut conn, dir) = failing_stub_connection("exit").await;
+        let closed = Arc::new(AtomicBool::new(false));
+        {
+            let closed = closed.clone();
+            conn.close = Arc::new(std::sync::Mutex::new(move || {
+                closed.store(true, Ordering::SeqCst);
+                Ok(())
+            }));
+        }
+        conn.add_update_handler = Arc::new(std::sync::Mutex::new(|_handler| {}));
+
+        let cancel = CancellationToken::new();
+        // The exit-path stand-in: it blocks on the token, then closes the
+        // connection, mirroring the ctrl-c handler in `App::run`.
+        let handler_cancel = cancel.clone();
+        let handler_conn = conn.clone();
+        let handler = tokio::spawn(async move {
+            select! {
+                _ = handler_cancel.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            handler_cancel.cancel();
+            handler_conn.close().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+
+        let path = seed_file("exit");
+        let seed_dir = path.parent().expect("seed file has a parent").to_path_buf();
+        let mut share = Share::new(conn, Mode::Seed { path }).expect("share");
+        let start = tokio::time::timeout(Duration::from_secs(60), share.start(cancel))
+            .await
+            .expect("Share::start must return on a failed construction, not hang");
+        assert!(
+            start.is_err(),
+            "failed announcer construction must return Err"
+        );
+
+        // The exit path must complete: the handler unblocked on the cancelled
+        // token and closed the connection.
+        let handler_result = tokio::time::timeout(Duration::from_secs(30), handler)
+            .await
+            .expect("the ctrl-c handler stand-in must unblock when the token is cancelled")
+            .expect("handler task must not panic");
+        assert!(handler_result.is_ok(), "handler must close the connection cleanly");
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "the connection must be closed on the error path"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(seed_dir);
+    }
+
+    /// Mode A diagnostic: after `Share::start` returns `Err`, the announcer's
+    /// dead-routes handler must not warn "route change consumer task is dead"
+    /// — a failed startup drops the channel's last receiver before the
+    /// announcer task is ever spawned, and the app is exiting, so the warning
+    /// would bury the real error. On a revert the handler warns and the
+    /// capture catches it.
+    #[tokio::test]
+    async fn test_dead_routes_handler_silent_after_failed_start() {
+        let (mut conn, dir) = failing_stub_connection("dead-routes").await;
+        let handlers: Arc<std::sync::Mutex<Vec<Box<dyn UpdateHandler + Send + Sync>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let handlers = handlers.clone();
+            conn.add_update_handler = Arc::new(std::sync::Mutex::new(move |handler| {
+                handlers.lock().unwrap().push(handler);
+            }));
+        }
+
+        let path = seed_file("dead-routes");
+        let seed_dir = path.parent().expect("seed file has a parent").to_path_buf();
+        let mut share = Share::new(conn, Mode::Seed { path }).expect("share");
+        let cancel = CancellationToken::new();
+        let start = tokio::time::timeout(Duration::from_secs(60), share.start(cancel))
+            .await
+            .expect("Share::start must return on a failed construction, not hang");
+        assert!(start.is_err(), "failed announcer construction must return Err");
+
+        // A route change arrives after the failed startup: the announcer's
+        // consumer is gone. The handler must stay quiet about it.
+        let route_change = VeilidRouteChange {
+            dead_routes: vec![RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0xa5u8; 32]))],
+            ..Default::default()
+        };
+        let captured: Arc<std::sync::Mutex<Vec<u8>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let captured = captured.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(CaptureWriter(captured))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                for handler in handlers.lock().unwrap().iter() {
+                    handler.route_change(&route_change);
+                }
+            });
+        }
+        let log = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 log");
+        assert!(
+            !log.contains("route change consumer task is dead"),
+            "dead-consumer warning must not fire after a failed startup, got: {log}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(seed_dir);
     }
 }

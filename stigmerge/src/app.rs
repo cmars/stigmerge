@@ -83,8 +83,16 @@ impl App {
             return Ok(());
         }
 
-        let res = self.run_with_connection(cancel, conn.clone()).await;
+        let res = self.run_with_connection(cancel.clone(), conn.clone()).await;
         trace!(?res, "run_with_connection completed");
+        if res.is_err() {
+            // A failed startup must not hang the process: the ctrl-c handler
+            // above selects on this token, so cancelling it unblocks the
+            // await below, closes the connection, and lets run() log the
+            // error and return, so main can print it and the runtime can shut
+            // down.
+            cancel.cancel();
+        }
         if let Err(err) = ctrl_c_handler.await {
             warn!(?err);
         }

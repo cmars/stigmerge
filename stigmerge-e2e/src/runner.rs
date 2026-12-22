@@ -340,7 +340,9 @@ impl ChildPool {
 }
 
 /// Spawn a stigmerge process the way the scripts do: `--no-ui`, an explicit
-/// state dir, stdout captured to a log file, stderr inherited.
+/// state dir, stdout captured to a log file, and stderr captured next to it.
+/// Capturing stderr keeps the error path's final diagnostics — main prints the
+/// failure there — in the per-run logs instead of only the harness console.
 fn spawn_stigmerge(
     bin: &Path,
     cwd: &Path,
@@ -350,6 +352,9 @@ fn spawn_stigmerge(
 ) -> Result<ProcessWatch> {
     let log = std::fs::File::create(log_path)
         .with_context(|| format!("create log {}", log_path.display()))?;
+    let stderr_path = log_path.with_extension("stderr.log");
+    let stderr = std::fs::File::create(&stderr_path)
+        .with_context(|| format!("create log {}", stderr_path.display()))?;
     // The child chdirs to `cwd` before exec, so a relative program path
     // would resolve against the child's directory; make it absolute first.
     let absolute_bin = std::path::absolute(bin)
@@ -361,7 +366,7 @@ fn spawn_stigmerge(
         .args(subcommand)
         .current_dir(cwd)
         .stdout(std::process::Stdio::from(log))
-        .stderr(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::from(stderr))
         .spawn()
         .with_context(|| format!("spawn {}", bin.display()))?;
     Ok(ProcessWatch::new(child))
