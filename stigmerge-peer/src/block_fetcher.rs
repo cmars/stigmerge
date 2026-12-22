@@ -3,10 +3,12 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use stigmerge_fileindex::BLOCK_SIZE_BYTES;
 use tokio::fs::File;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tracing::warn;
 use veilid_core::Target;
 use veilnet::connection::RoutingContext;
 use veilnet::Connection;
@@ -16,6 +18,20 @@ use crate::types::{PieceState, RemoteShareInfo};
 use crate::{Error, Result};
 
 use super::types::FileBlockFetch;
+
+/// Upper bound on a single block-request reply wait.
+///
+/// A lost reply — a dropped `app_call`, a transient connection error, or a
+/// seeder reply silently dropped in its unjoined reply `JoinSet` — must fail
+/// the fetch within this bound instead of hanging the lease join forever (the
+/// T9 block-request stall). 30 s is ~180x the ~164 ms median DHT latency seen
+/// in e2e logs and 3x the seeder helper's 10 s reply wait, so a slow but
+/// healthy peer is not failed; it equals the fetch pool's 30 s backoff
+/// `max_interval`, so a failed lease retries on the same cadence; and it is
+/// 1/10 of the 300 s `lease_duration`, so the lease never expires mid-fetch.
+/// A lost reply therefore fails well inside the e2e poll budget (~325 s),
+/// leaving room for several release-and-retry recovery cycles.
+pub const BLOCK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct BlockFetcher<C: Connection> {
     conn: C,
@@ -96,7 +112,30 @@ impl<C: Connection + Send + Sync> BlockFetcher<C> {
             block: block as u8,
         });
         let block_req_bytes = block_req.encode()?;
-        let resp_bytes = routing_context.app_call(target, block_req_bytes).await?;
+        // Bound the reply wait: a lost reply must surface as an error within
+        // `BLOCK_REQUEST_TIMEOUT` instead of hanging this await (and the lease
+        // join that awaits it) forever.
+        let resp_bytes = match tokio::time::timeout(
+            BLOCK_REQUEST_TIMEOUT,
+            routing_context.app_call(target.clone(), block_req_bytes),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_elapsed) => {
+                warn!(
+                    piece,
+                    block,
+                    ?target,
+                    timeout_secs = BLOCK_REQUEST_TIMEOUT.as_secs(),
+                    "block request timed out waiting for reply"
+                );
+                return Err(Error::msg(format!(
+                    "block request timed out after {} s waiting for reply",
+                    BLOCK_REQUEST_TIMEOUT.as_secs()
+                )));
+            }
+        };
         Ok(if resp_bytes.is_empty() {
             None
         } else {

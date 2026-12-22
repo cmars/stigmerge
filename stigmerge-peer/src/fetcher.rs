@@ -571,6 +571,13 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
                 block_index,
             })?;
         }
+        // Close the channel once every block of the piece is queued: when the
+        // buffer drains, `recv_async` returns Disconnected and a fetcher task
+        // finishes. Leaving the sender alive would park the remaining tasks on
+        // `recv_async` forever, so one failed block fetch (e.g. a block-request
+        // timeout) could hang the lease join on a sibling that will never
+        // receive another block.
+        drop(blocks_tx);
 
         // Five concurrent block fetchers
         let mut tasks = JoinSet::new();
@@ -584,27 +591,33 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
             tasks.spawn(async move {
                 let mut block_fetcher = BlockFetcher::new(conn, local_root);
                 loop {
-                    select! {
-                        _ = cancel.cancelled() => {
-                            return Err(CancelError.into());
+                    let block_fetch = select! {
+                        _ = cancel.cancelled() => return Err(CancelError.into()),
+                        res = blocks_rx.recv_async() => match res {
+                            Ok(block_fetch) => block_fetch,
+                            // Channel closed: every block of the piece has been
+                            // queued (and likely fetched by a sibling); done.
+                            // `RecvError` has only the `Disconnected` variant.
+                            Err(flume::RecvError::Disconnected) => return Ok(()),
+                        },
+                    };
+                    // Cover the block fetch with cancellation as well as the
+                    // fetcher's own request timeout, so a hung or slow peer
+                    // reply cannot keep this task (and the lease join) alive
+                    // past cancellation.
+                    let result = select! {
+                        _ = cancel.cancelled() => return Err(CancelError.into()),
+                        result = block_fetcher.fetch_block(remote_share.clone(), &block_fetch, true) => result,
+                    };
+                    match result {
+                        Ok((piece_state, _)) => {
+                            piece_verifier.update_piece(piece_state).await?;
                         }
-                        res = blocks_rx.recv_async() => {
-                            let block_fetch = res?;
-                            match block_fetcher.fetch_block(remote_share.clone(), &block_fetch, true).await {
-                                Ok((piece_state, _)) => {
-                                    piece_verifier.update_piece(piece_state).await?;
-                                }
-                                Err(err) => {
-                                    return Err(err);
-                                }
-                            }
-                            if blocks_rx.is_empty() {
-                                return Ok(());
-                            }
+                        Err(err) => {
+                            return Err(err);
                         }
                     }
                 }
-
             });
         }
 

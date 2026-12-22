@@ -18,6 +18,7 @@ use veilnet::connection::{
 };
 
 use crate::{
+    block_fetcher::{BlockFetcher, BLOCK_REQUEST_TIMEOUT},
     content_addressable::ContentAddressable,
     fetcher::{Fetcher, Status},
     index_digest_mismatch, is_cancelled,
@@ -29,7 +30,7 @@ use crate::{
     seeder::{block_request_handler, Seeder},
     share_resolver::{ShareNotifier, ShareResolver},
     tests::{stub_share_reads, temp_file},
-    types::{LocalShareInfo, PieceState},
+    types::{FileBlockFetch, LocalShareInfo, PieceState, RemoteShareInfo},
     Retry,
 };
 
@@ -1214,5 +1215,65 @@ async fn test_fetcher_completes_when_have_map_completes() {
     assert!(
         result.is_ok(),
         "a completed fetcher must end normally, got: {result:?}"
+    );
+}
+
+/// A lost block-request reply must not hang the fetcher: `BlockFetcher`
+/// bounds the `app_call` reply wait with `BLOCK_REQUEST_TIMEOUT`, so a peer
+/// that never replies surfaces an error within that bound instead of hanging
+/// the lease join forever (the T9 block-request stall). The stub's `app_call`
+/// never returns here — the test holds the stub's `app_call` mutex, so the
+/// call hangs at lock acquisition, the "stuck holder" hang mode. Without the
+/// bound, `fetch_block` would hang and the test-level timeout below would fire
+/// instead of the fetch failing.
+#[tokio::test]
+async fn test_block_request_timeout_bounds_lost_reply() {
+    // One block of remote content, used only to build the `RemoteShareInfo`
+    // the fetcher needs to address the request.
+    let tf = temp_file(0xa5u8, BLOCK_SIZE_BYTES);
+    let indexer = Indexer::from_file(tf.path()).await.expect("indexer");
+    let mut index = indexer.index().await.expect("index");
+    let index_digest = index.digest().expect("index digest");
+    let remote_share = Arc::new(RemoteShareInfo {
+        key: RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default()),
+        header: Header::new([0xab; 32], 42, 1, [0xcd; 99].as_slice(), None, None),
+        index,
+        index_digest,
+        route_id: RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0u8; 32])),
+        have_map: PieceMap::new(),
+    });
+
+    // A stub routing context whose `app_call` never returns: hold the stub's
+    // `app_call` mutex so the fetcher's call hangs at lock acquisition — a
+    // lost reply.
+    let temp_dir = TempDir::new().unwrap();
+    let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+    let rc = StubRoutingContext::new(StubAPI::new(veilid_api));
+    let stuck_app_call = rc.app_call.clone();
+    let conn = StubConnection::new(rc);
+    let _stuck_holder = stuck_app_call.lock().await;
+
+    let mut block_fetcher =
+        BlockFetcher::new(conn, tf.path().parent().unwrap().to_path_buf());
+    let block = FileBlockFetch {
+        file_index: 0,
+        piece_index: 0,
+        piece_offset: 0,
+        block_index: 0,
+    };
+
+    // The fetch must fail within the bound, not hang. On revert (no timeout on
+    // the `app_call`), `fetch_block` hangs forever and this test-level timeout
+    // fires instead, failing the test rather than hanging the suite.
+    let err = tokio::time::timeout(
+        BLOCK_REQUEST_TIMEOUT + Duration::from_secs(10),
+        block_fetcher.fetch_block(remote_share, &block, true),
+    )
+    .await
+    .expect("block fetch must fail within the request timeout, not hang")
+    .expect_err("a lost block reply must surface an error");
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected a block-request timeout error, got: {err:?}"
     );
 }
