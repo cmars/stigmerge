@@ -426,17 +426,18 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                     anyhow::bail!("failed to resolve initial shares");
                 }
 
-                // Set up fetcher for fetching mode. The supervised task is
-                // spawned through a factory the supervisor can re-invoke.
+                // Set up fetcher for fetching mode. The status channel is
+                // created here, once, and the sender is handed to the
+                // supervised fetcher through its factory. No fetcher may be
+                // constructed outside the factory: `Fetcher::new` subscribes a
+                // resolver notifier, so a fetcher that drops right after
+                // construction would leave that notifier's sender dead in the
+                // resolver's handler chain, and the next `share_changed` would
+                // fail with a closed channel. The factory closure holds a
+                // sender clone so the channel also survives restarts of the
+                // fetcher task.
+                let (status_tx, status_rx) = watch::channel(fetcher::Status::NotStarted);
                 let remote_shares_for_task = remote_shares.clone();
-                let fetcher = fetcher::Fetcher::new(
-                    self.conn.clone(),
-                    share.clone(),
-                    piece_verifier.clone(),
-                    share_resolver.clone(),
-                    remote_shares,
-                )
-                .await;
 
                 // Add any remote shares we resolved
                 for share_key in self.mode.share_keys() {
@@ -458,7 +459,7 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
 
                 self.tasks.spawn(Self::send_fetch_progress(
                     cancel.clone(),
-                    fetcher.subscribe_fetcher_status(),
+                    status_rx,
                     self.events_tx.clone(),
                 ));
                 let conn = self.conn.clone();
@@ -474,9 +475,11 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                         let verifier = verifier_for_task.clone();
                         let resolver = resolver_for_task.clone();
                         let remote_shares = remote_shares_for_task.clone();
+                        let status_tx = status_tx.clone();
                         let cancel = fetcher_cancel.clone();
                         Box::pin(async move {
-                            let fetcher = fetcher::Fetcher::new(
+                            let fetcher = fetcher::Fetcher::new_with_status(
+                                status_tx,
                                 conn,
                                 share,
                                 verifier,
@@ -700,10 +703,17 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
-    use stigmerge_peer::{classify, Failure};
+    use stigmerge_peer::{
+        classify,
+        proto::{Encoder, Header, HaveMapRef},
+        Failure,
+    };
     use tokio_util::sync::CancellationToken;
     use tracing_subscriber::fmt::MakeWriter;
-    use veilid_core::{BareRouteId, RouteId, VeilidAPIError, VeilidRouteChange, CRYPTO_KIND_VLD0};
+    use veilid_core::{
+        BareRouteId, DHTSchema, RecordKey, RouteBlob, RouteId, VeilidAPIError, VeilidRouteChange,
+        CRYPTO_KIND_VLD0,
+    };
     use veilnet::connection::{
         testing::{create_test_api, StubAPI, StubConnection, StubRoutingContext},
         UpdateHandler,
@@ -1045,5 +1055,355 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(seed_dir);
+    }
+
+    /// A connection stubbed for fetch-mode startup. The bootstrap share's
+    /// header, index, and have map are replayed from values materialized on
+    /// the real test node — the pattern `stigmerge_peer`'s resolver tests use,
+    /// since `ValueData` has no public constructor. Route imports return a
+    /// fixed route so the resolver records the bootstrap share, and update
+    /// handlers are captured so the test can drive the resolver's dead-routes
+    /// handler directly.
+    struct FetchStub {
+        conn: StubConnection,
+        /// The bootstrap share key `Share::start` resolves.
+        share_key: RecordKey,
+        /// The fetch-mode root directory. Kept empty: the supervised fetcher
+        /// finds no local content and stays in the fetching state, so its
+        /// resolver notifier stays subscribed for the duration of the test.
+        root: PathBuf,
+        /// The route the resolver imports for the bootstrap share. Driving a
+        /// route change with this id makes the resolver refresh the share.
+        route_id: RouteId,
+        /// Route-import call count. `Share::start` imports twice: the
+        /// bootstrap resolve and the resolver's `add_share`. The driven
+        /// dead-route refresh imports a third time; its `share_changed` runs
+        /// synchronously after that import returns, so crossing the count
+        /// proves the notification fired.
+        imports: Arc<AtomicUsize>,
+        /// Update handlers registered on the connection, in registration
+        /// order. `Share::start` registers the resolver's dead-routes handler
+        /// first.
+        handlers: Arc<std::sync::Mutex<Vec<Box<dyn UpdateHandler + Send + Sync>>>>,
+        /// Temp directory to remove when the test ends.
+        dir: PathBuf,
+    }
+
+    async fn fetch_mode_stub(tag: &str) -> FetchStub {
+        let dir =
+            std::env::temp_dir().join(format!("stigmerge-modeB1-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let veilid_api = create_test_api(&dir).await.expect("veilid test api");
+        let real_rc = veilid_api.routing_context().expect("routing context");
+
+        // Index a small file to stand in as the bootstrap share's content.
+        let file = dir.join("payload.bin");
+        std::fs::write(&file, vec![0xa5u8; 65536]).expect("write payload");
+        let indexer = Indexer::from_file(&file).await.expect("indexer");
+        let index = indexer.index().await.expect("index");
+        let index_bytes = index.encode().expect("encode index");
+
+        // Materialize the bootstrap share's DHT values on the real test node.
+        // Every read of the share header returns a distinct header: the
+        // bootstrap resolve reads one, the resolver's `add_share` reads one
+        // and records it, and the driven dead-route refresh re-reads and
+        // compares against the recorded header. A distinct header per read
+        // means the refresh's re-read always differs from whatever header was
+        // recorded last, so the refresh always proceeds to import and notify.
+        // Five reads fit the test window — bootstrap, add_share, refresh, and
+        // two from the peer-gossip task's reaction to the refresh's
+        // notification — so six headers are materialized.
+        const HEADER_READS: usize = 6;
+        let share_key = real_rc
+            .create_dht_record(CRYPTO_KIND_VLD0, DHTSchema::dflt(2).unwrap(), None)
+            .await
+            .expect("create share record")
+            .key();
+        let have_key = real_rc
+            .create_dht_record(CRYPTO_KIND_VLD0, DHTSchema::dflt(1).unwrap(), None)
+            .await
+            .expect("create have map record")
+            .key();
+        let scratch_key = real_rc
+            .create_dht_record(
+                CRYPTO_KIND_VLD0,
+                DHTSchema::dflt(HEADER_READS as u16).unwrap(),
+                None,
+            )
+            .await
+            .expect("create scratch record")
+            .key();
+        let headers: Vec<Header> = (0..HEADER_READS)
+            .map(|read| {
+                let mut header =
+                    Header::from_index(&index, &index_bytes, format!("route-{read}").as_bytes());
+                header.set_have_map(HaveMapRef::new(have_key.clone(), 1));
+                header
+            })
+            .collect();
+        for (key, subkey, bytes) in [
+            (&share_key, 0, headers[0].encode().expect("encode header")),
+            (&share_key, 1, index_bytes.clone()),
+            (&have_key, 0, vec![0u8; 100]),
+        ] {
+            real_rc
+                .set_dht_value(key.clone(), subkey, bytes, None)
+                .await
+                .expect("set dht value");
+        }
+        let index_value = real_rc
+            .get_dht_value(share_key.clone(), 1, false)
+            .await
+            .expect("get index")
+            .expect("index value");
+        let have_value = real_rc
+            .get_dht_value(have_key.clone(), 0, false)
+            .await
+            .expect("get have map")
+            .expect("have map value");
+        let mut header_values = Vec::with_capacity(HEADER_READS);
+        for (read, header) in headers.into_iter().enumerate() {
+            real_rc
+                .set_dht_value(
+                    scratch_key.clone(),
+                    read as u32,
+                    header.encode().expect("encode header"),
+                    None,
+                )
+                .await
+                .expect("set header value");
+            header_values.push(
+                real_rc
+                    .get_dht_value(scratch_key.clone(), read as u32, false)
+                    .await
+                    .expect("get header value")
+                    .expect("header value"),
+            );
+        }
+
+        let route_id = RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0xb1u8; 32]));
+        let imports = Arc::new(AtomicUsize::new(0));
+        let handlers: Arc<std::sync::Mutex<Vec<Box<dyn UpdateHandler + Send + Sync>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let mut api = StubAPI::new(veilid_api);
+        api.new_custom_private_route = Arc::new(tokio::sync::Mutex::new(|_, _, _| {
+            // The announcer's own route; distinct from the imported remote
+            // route so the two components never collide.
+            Ok(RouteBlob {
+                route_id: RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0xb2u8; 32])),
+                blob: b"local route".to_vec(),
+            })
+        }));
+        {
+            let imports = imports.clone();
+            let route_id = route_id.clone();
+            api.import_remote_private_route = Arc::new(std::sync::Mutex::new(move |_blob| {
+                imports.fetch_add(1, Ordering::SeqCst);
+                Ok(route_id.clone())
+            }));
+        }
+        api.release_private_route = Arc::new(std::sync::Mutex::new(|_route_id| Ok(())));
+
+        let mut routing_context = StubRoutingContext::new(api);
+        {
+            let header_reads = Arc::new(AtomicUsize::new(0));
+            let hook_share_key = share_key.clone();
+            let hook_have_key = have_key.clone();
+            routing_context.get_dht_value = Arc::new(tokio::sync::Mutex::new(
+                move |key: RecordKey, subkey, _force_refresh| {
+                    if key == hook_share_key {
+                        return Ok(Some(if subkey == 0 {
+                            // Each header read returns the next distinct
+                            // header; reads past the materialized set replay
+                            // the last one.
+                            let read = header_reads.fetch_add(1, Ordering::SeqCst);
+                            header_values[read.min(HEADER_READS - 1)].clone()
+                        } else {
+                            index_value.clone()
+                        }));
+                    }
+                    if key == hook_have_key {
+                        return Ok(Some(have_value.clone()));
+                    }
+                    // Local records the announcer and seeder create read
+                    // nothing back; empty values are the tested-empty shape.
+                    Ok(None)
+                },
+            ));
+        }
+        routing_context.set_dht_value = Arc::new(tokio::sync::Mutex::new(
+            |_key, _subkey, _data, _options| Ok(None),
+        ));
+        routing_context.watch_dht_values =
+            Arc::new(tokio::sync::Mutex::new(|_key, _subkeys, _expiration, _count| Ok(true)));
+        routing_context.cancel_dht_watch =
+            Arc::new(tokio::sync::Mutex::new(|_key, _subkeys| Ok(true)));
+        // The peer-gossip task reacts to the refresh's `share_changed` by
+        // sending an advertise request to the resolved peer, and the stub's
+        // default `app_message` panics on any message. Answer it so the gossip
+        // task completes its reaction instead of panicking into a supervisor
+        // restart.
+        routing_context.app_message =
+            Arc::new(tokio::sync::Mutex::new(|_target, _data| Ok(())));
+
+        let mut conn = StubConnection::new(routing_context);
+        conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+        conn.reset = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+        conn.close = Arc::new(std::sync::Mutex::new(|| Ok(())));
+        {
+            let handlers = handlers.clone();
+            conn.add_update_handler = Arc::new(std::sync::Mutex::new(move |handler| {
+                handlers.lock().unwrap().push(handler);
+            }));
+        }
+
+        let root = dir.join("fetch-root");
+        std::fs::create_dir_all(&root).expect("create fetch root");
+        FetchStub {
+            conn,
+            share_key,
+            root,
+            route_id,
+            imports,
+            handlers,
+            dir,
+        }
+    }
+
+    /// Poll the captured log until `needle` appears, bounded by `timeout`.
+    /// The runtime is single-threaded, so every task's logs land in the same
+    /// capture buffer; the sleep yields to let those tasks run.
+    async fn wait_for_log(
+        captured: &Arc<std::sync::Mutex<Vec<u8>>>,
+        needle: &str,
+        timeout: Duration,
+    ) {
+        let msg = format!("timed out waiting for {needle:?} in the captured log");
+        tokio::time::timeout(timeout, async {
+            loop {
+                if String::from_utf8_lossy(&captured.lock().unwrap()).contains(needle) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{msg}"));
+    }
+
+    /// Poll the route-import count until it reaches `count`, bounded by
+    /// `timeout`.
+    async fn wait_for_imports(imports: &Arc<AtomicUsize>, count: usize, timeout: Duration) {
+        tokio::time::timeout(timeout, async {
+            while imports.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the resolver must process the dead-route refresh");
+    }
+
+    /// Mode B1: a fetch-mode `Share::start` must not leave a dead fetcher
+    /// notifier in the resolver's handler chain. `Fetcher::new` subscribes a
+    /// resolver notifier; a fetcher constructed outside the supervised factory
+    /// drops at the end of the fetch arm and takes its receiver with it, so
+    /// the chain's sender dies and the next `share_changed` logs a closed-
+    /// channel ERROR/WARN pair before dropping the dead handler.
+    ///
+    /// The resolver's `HandlerChain` is private with no counting hook, so the
+    /// test asserts the observable behavior instead: after `Share::start`
+    /// returns, a dead-route refresh drives `share_changed` through the real
+    /// resolver task, and the captured log must hold no "sending on a closed
+    /// channel" line. Waiting for the supervised fetcher's first state line
+    /// first pins that a live fetcher notifier is subscribed, so a pass is
+    /// not vacuous. On a revert the throwaway fetcher's dead notifier fires
+    /// the pair during that refresh and the assertion fails.
+    #[tokio::test]
+    async fn test_fetch_start_leaves_no_dead_fetcher_notifier() {
+        let FetchStub {
+            conn,
+            share_key,
+            root,
+            route_id,
+            imports,
+            handlers,
+            dir,
+        } = fetch_mode_stub("b1").await;
+
+        let mut share = Share::new(
+            conn,
+            Mode::Fetch {
+                root,
+                want_index_digest: None,
+                share_keys: vec![share_key],
+            },
+        )
+        .expect("share");
+        // `Share::start` sends the share-info event; a receiver must exist.
+        let _events = share.subscribe_events();
+        let cancel = CancellationToken::new();
+
+        // Capture every log on this thread: the test runtime is single-
+        // threaded, so the resolver, fetcher, and supervisor tasks log here
+        // too, and the guard stays set across the awaits below.
+        let captured: Arc<std::sync::Mutex<Vec<u8>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(CaptureWriter(captured.clone()))
+            .finish();
+        let dispatch = tracing::dispatcher::Dispatch::new(subscriber);
+        let _capture = tracing::dispatcher::set_default(&dispatch);
+
+        let start = tokio::time::timeout(Duration::from_secs(60), share.start(cancel.clone()))
+            .await
+            .expect("Share::start must not hang");
+        assert!(
+            start.is_ok(),
+            "fetch-mode start must succeed against the stub, got: {start:?}"
+        );
+
+        // Startup imports exactly twice — the bootstrap resolve and the
+        // resolver's `add_share`. Pin that baseline so the import wait below
+        // cannot pass before the driven refresh runs.
+        assert_eq!(
+            imports.load(Ordering::SeqCst),
+            2,
+            "fetch-mode startup must import exactly twice (bootstrap resolve + add_share)"
+        );
+
+        // Wait for the supervised fetcher to come up: the factory constructs
+        // the fetcher — subscribing its resolver notifier — before `run`
+        // logs its first state, so seeing the state line proves a live
+        // fetcher notifier is in the chain.
+        wait_for_log(&captured, "state=Indexing", Duration::from_secs(30)).await;
+
+        // Drive a dead remote route through the resolver's dead-routes
+        // handler — the first update handler `Share::start` registers — so
+        // the resolver refreshes the bootstrap share and calls
+        // `share_changed`. The stub returns a distinct header per read, so
+        // the refresh's re-read differs from the recorded header and the
+        // refresh proceeds to import and notify.
+        let route_change = VeilidRouteChange {
+            dead_remote_routes: vec![route_id],
+            ..Default::default()
+        };
+        handlers.lock().unwrap()[0].route_change(&route_change);
+        // Wait for the refresh's import — the third. The refresh's
+        // `share_changed` runs synchronously after that import returns, so
+        // once the count reaches 3 the notification has already run: a dead
+        // notifier in the chain would have logged its closed-channel pair.
+        wait_for_imports(&imports, 3, Duration::from_secs(30)).await;
+
+        let log = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 log");
+        assert!(
+            !log.contains("sending on a closed channel"),
+            "the resolver's handler chain must not hold a dead fetcher \n\
+             notifier after fetch-mode startup; a closed-channel send means \n\
+             one does. Captured log: {log}"
+        );
+
+        cancel.cancel();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

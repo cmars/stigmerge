@@ -97,6 +97,10 @@ pub enum Status {
 }
 
 impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
+    /// Construct a fetcher that owns its status channel. Callers that need
+    /// the status channel to outlive this fetcher instance — a supervised
+    /// factory that restarts the fetcher, for example — should use
+    /// [`Fetcher::new_with_status`] and pass an external sender instead.
     pub async fn new(
         conn: C,
         share: LocalShareInfo,
@@ -104,7 +108,31 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
         share_resolver: ShareResolver<C>,
         initial_shares: Vec<RemoteShareInfo>,
     ) -> Self {
-        let (status_tx, status_rx) = watch::channel(Status::NotStarted);
+        let (status_tx, _status_rx) = watch::channel(Status::NotStarted);
+        Self::new_with_status(
+            status_tx,
+            conn,
+            share,
+            piece_verifier,
+            share_resolver,
+            initial_shares,
+        )
+        .await
+    }
+
+    /// Construct a fetcher that reports progress through an external status
+    /// channel. The caller keeps a sender clone so the channel outlives this
+    /// fetcher instance across restarts; the fetcher's receiver subscribes to
+    /// that channel.
+    pub async fn new_with_status(
+        status_tx: watch::Sender<Status>,
+        conn: C,
+        share: LocalShareInfo,
+        piece_verifier: PieceVerifier,
+        share_resolver: ShareResolver<C>,
+        initial_shares: Vec<RemoteShareInfo>,
+    ) -> Self {
+        let status_rx = status_tx.subscribe();
 
         let (share_notifier, remote_share_rx) = ShareNotifier::new("fetcher");
         share_resolver.subscribe(Box::new(share_notifier)).await;
