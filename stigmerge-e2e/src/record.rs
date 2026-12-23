@@ -1,9 +1,8 @@
 //! The measurement record: one per run, serialized as a JSON line.
 //!
-//! Fields follow the sprint plan's measurement protocol: scenario, run index,
-//! seeder binary provenance, fetcher binary provenance, outcome class,
-//! duration, and the evidence (digest match, process liveness at exit, last
-//! log line).
+//! Fields: scenario, run index, seeder binary provenance, fetcher binary
+//! provenance, outcome class, duration, and the evidence (digest match,
+//! process liveness at exit, last log line).
 
 use crate::classify::Outcome;
 use crate::provenance::Provenance;

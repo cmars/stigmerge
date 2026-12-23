@@ -20,8 +20,8 @@ macro_rules! backoff_retry {
             let mut _attempt = 0u32;
             loop {
                 // The attempt is cancel-aware: when the token fires while an
-                // attempt is in flight, the attempt future is dropped — which
-                // releases any `tokio::sync::Mutex` guard it held — and the
+                // attempt is in flight, the attempt future is dropped, which
+                // releases any `tokio::sync::Mutex` guard it held, and the
                 // task returns CancelError instead of hanging on a stuck await.
                 let _result = tokio::select! {
                     res = async {

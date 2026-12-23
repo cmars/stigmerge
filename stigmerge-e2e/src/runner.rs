@@ -1,10 +1,8 @@
 //! Orchestration: spawn the stigmerge binary, poll, classify, record.
 //!
-//! The runner reproduces the orchestration of `scripts/e2e_seed_fetch.sh` and
-//! `scripts/e2e_upgrade.sh`: a seeder process announces a share key, the
-//! fetcher process fetches it, and the run is classified by the state of the
-//! process that was supposed to produce convergence. One record is written per
-//! run so the before/after comparison is mechanical.
+//! A seeder process announces a share key, the fetcher process fetches it, and
+//! the run is classified by the state of the process under test. One record is
+//! written per run.
 
 use std::{
     path::{Path, PathBuf},
@@ -25,8 +23,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Scenario {
     /// Both roles run the selected binaries: `--seeder-bin` seeds and
-    /// `--fetcher-bin` fetches. The two selections are independent, which is
-    /// what the controlled experiment varies.
+    /// `--fetcher-bin` fetches. The two selections are independent.
     SeedFetch,
     /// The seeder role starts from a binary built at `--old-ref` (the
     /// upgrade path: the old version writes the state directory), then the
@@ -44,11 +41,11 @@ impl Scenario {
     }
 }
 
-/// The scripts' polling schedule: delays of 1, 2, ..., max seconds, for an
-/// overall budget of 1+2+...+max seconds (325s at the default of 25).
+/// The polling schedule: delays of 1, 2, ..., max seconds, for an overall
+/// budget of 1+2+...+max seconds (325s at the default of 25).
 pub const DEFAULT_MAX_POLL_DELAY: u64 = 25;
 
-/// The size of the e2e test file: 2 MiB + 1 byte, as the scripts use.
+/// The size of the e2e test file: 2 MiB + 1 byte.
 const TEST_FILE_LEN: usize = 2_097_153;
 
 /// The runner's configuration for one batch of runs.
@@ -145,7 +142,7 @@ pub async fn run(config: &Config) -> Result<Summary> {
         }
         Scenario::Upgrade => {
             // The old seeder binary is built once per batch and reused by
-            // every run, like the upgrade script.
+            // every run.
             let old_build = OldBuild::new(&config.old_ref)?;
             let binaries = Binaries {
                 seeder: provenance::binary_provenance(&old_build.binary)?,
@@ -282,8 +279,7 @@ impl ProcessWatch {
         self.exited
     }
 
-    /// Kill the process if it is still alive, then reap it. The scripts'
-    /// EXIT trap kills the backgrounded processes the same way.
+    /// Kill the process if it is still alive, then reap it.
     async fn kill_wait(&mut self) {
         if !self.exited {
             let _ = self.child.kill().await;
@@ -294,10 +290,8 @@ impl ProcessWatch {
 }
 
 /// The processes spawned by one run, tracked so that every exit path kills
-/// and reaps them — the runner's equivalent of the e2e scripts' EXIT trap.
-/// Without this, an error after a spawn (a failed fetcher spawn, a poll io
-/// error) would orphan a live child that keeps running and perturbs the
-/// live-network stall-rate measurement.
+/// and reaps them. Without this, an error after a spawn (a failed fetcher
+/// spawn, a poll io error) would orphan a live child that keeps running.
 struct ChildPool {
     children: Vec<ProcessWatch>,
 }
@@ -339,10 +333,10 @@ impl ChildPool {
     }
 }
 
-/// Spawn a stigmerge process the way the scripts do: `--no-ui`, an explicit
-/// state dir, stdout captured to a log file, and stderr captured next to it.
-/// Capturing stderr keeps the error path's final diagnostics — main prints the
-/// failure there — in the per-run logs instead of only the harness console.
+/// Spawn a stigmerge process: `--no-ui`, an explicit state dir, stdout captured
+/// to a log file, and stderr captured next to it. Capturing stderr keeps the
+/// error path's final diagnostics (main prints the failure there) in the
+/// per-run logs instead of only the harness console.
 fn spawn_stigmerge(
     bin: &Path,
     cwd: &Path,
@@ -372,7 +366,7 @@ fn spawn_stigmerge(
     Ok(ProcessWatch::new(child))
 }
 
-/// Write the e2e test file: 2 MiB + 1 byte of random data, as the scripts do.
+/// Write the e2e test file: 2 MiB + 1 byte of random data.
 fn write_test_file(path: &Path) -> Result<()> {
     use std::io::Read;
     let mut urandom =
@@ -385,9 +379,9 @@ fn write_test_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Poll for the seeder's share key with the scripts' increasing-delay
-/// schedule. Returns the key, or `None` when the seeder never announced one
-/// within the budget (including when the seeder process died first).
+/// Poll for the seeder's share key on an increasing-delay schedule. Returns
+/// the key, or `None` when the seeder never announced one within the budget
+/// (including when the seeder process died first).
 async fn wait_for_seed_key(
     state_dir: &Path,
     seeder: &mut ProcessWatch,
@@ -401,7 +395,7 @@ async fn wait_for_seed_key(
             return Ok(Some(key));
         }
         // A dead seeder cannot announce: stop waiting instead of burning the
-        // rest of the budget, like a script that would fail fast under set -e.
+        // rest of the budget.
         if seeder.exited() {
             return Ok(None);
         }
@@ -410,8 +404,8 @@ async fn wait_for_seed_key(
     Ok(None)
 }
 
-/// Poll for the fetched file's digest with the scripts' increasing-delay
-/// schedule. Returns whether the digest matched the expected digest.
+/// Poll for the fetched file's digest on an increasing-delay schedule. Returns
+/// whether the digest matched the expected digest.
 async fn wait_for_digest(
     fetch_dir: &Path,
     expected_digest: &str,
@@ -479,14 +473,12 @@ impl RunFacts<'_> {
 /// binary fetches it, the run is classified by the fetcher's state.
 ///
 /// Every spawned child is killed and reaped on every exit path, so an error
-/// after a spawn never orphans a live child that would perturb the
-/// live-network stall-rate measurement (see ChildPool).
+/// after a spawn never orphans a live child (see ChildPool).
 async fn seed_fetch_run(config: &Config, run_index: usize, binaries: &Binaries) -> Result<Record> {
     let mut pool = ChildPool::new();
     let result = seed_fetch_run_body(config, run_index, binaries, &mut pool).await;
-    // Kill and reap every spawned child on every exit path, like the old
-    // scripts' EXIT trap. Idempotent on the success path, where the body
-    // already reaped the children.
+    // Kill and reap every spawned child on every exit path. Idempotent on the
+    // success path, where the body already reaped the children.
     pool.kill_all().await;
     result
 }
@@ -587,8 +579,8 @@ async fn seed_fetch_run_body(
     let fetcher_alive = !pool.watch(fetcher_idx).exited();
     let seeder_alive = !pool.watch(seeder_idx).exited();
 
-    // The scripts' trap kills the backgrounded processes on exit; do the same
-    // so a live fetch-mode process never outlives its run.
+    // Kill the backgrounded processes on exit so a live fetch-mode process
+    // never outlives its run.
     pool.watch(seeder_idx).kill_wait().await;
     pool.watch(fetcher_idx).kill_wait().await;
 
@@ -617,8 +609,7 @@ async fn seed_fetch_run_body(
 /// scenario: the old seeder is killed by design before the fetch phase.
 ///
 /// Every spawned child is killed and reaped on every exit path, so an error
-/// after a spawn never orphans a live child that would perturb the
-/// live-network stall-rate measurement (see ChildPool).
+/// after a spawn never orphans a live child (see ChildPool).
 async fn upgrade_run(
     config: &Config,
     run_index: usize,
@@ -627,9 +618,8 @@ async fn upgrade_run(
 ) -> Result<Record> {
     let mut pool = ChildPool::new();
     let result = upgrade_run_body(config, run_index, old_binary, binaries, &mut pool).await;
-    // Kill and reap every spawned child on every exit path, like the old
-    // scripts' EXIT trap. Idempotent on the success path, where the body
-    // already reaped the children.
+    // Kill and reap every spawned child on every exit path. Idempotent on the
+    // success path, where the body already reaped the children.
     pool.kill_all().await;
     result
 }
@@ -702,7 +692,7 @@ async fn upgrade_run_body(
     pool.watch(old_seeder_idx).kill_wait().await;
 
     // The fetcher binary re-seeds in place (it stays resident so the fetch
-    // has a seeder) and fetches, like the upgrade script's new binary.
+    // has a seeder) and fetches.
     let new_seed_log = log_path_for(run_index, seed_dir.path(), "new_seed.log");
     let new_seeder_idx = pool.spawn(
         &config.fetcher_bin,
@@ -777,7 +767,7 @@ struct OldBuild {
 impl OldBuild {
     /// Build the binary at `old_ref` in a detached git worktree with its own
     /// lockfile, so the state directory starts out written by the previous
-    /// release, exactly like `scripts/e2e_upgrade.sh`.
+    /// release.
     fn new(old_ref: &str) -> Result<Self> {
         let worktree_parent = tempfile::TempDir::new().context("create worktree temp dir")?;
         let worktree = worktree_parent.path().join("repo");
@@ -874,7 +864,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"run_index\":0"));
         assert!(lines[1].contains("\"run_index\":1"));
-        // Appending preserves earlier records, like the measurement batches need.
+        // Appending preserves earlier records.
         let mut sink = RecordSink::new(Some(&path)).unwrap();
         sink.write(&sample_record(2)).unwrap();
         drop(sink);

@@ -1,10 +1,8 @@
 //! Failure classification for e2e runs.
 //!
-//! The classification rules are the sprint's measurement instrument: a run is
-//! classified by the state of the process that was supposed to produce
-//! convergence and by whether the app showed progress while it ran. A
-//! misclassification here would corrupt the before/after comparison the sprint
-//! exists to make, so the rules live in one pure function with table tests.
+//! A run is classified by the state of the process under test and by whether
+//! the app showed progress while it ran. The rules live in one pure function
+//! with table tests.
 
 use std::fmt;
 
@@ -55,8 +53,8 @@ pub enum ProcessState {
 /// The observable facts a run leaves behind, collected by the runner and fed
 /// to [`classify`].
 ///
-/// `fetcher_progress` and `seeder_progress` answer "did the app show progress
-/// while this process ran": the process's log advanced or its state files
+/// `fetcher_progress` and `seeder_progress` indicate whether the app made progress
+/// while the process ran: the process's log advanced or its state files
 /// (`share_key`, `index_digest`) appeared or changed during the run.
 #[derive(Debug, Clone, Copy)]
 pub struct ClassificationInput {
@@ -72,19 +70,7 @@ pub struct ClassificationInput {
     pub seeder_progress: bool,
 }
 
-/// Classify a run.
-///
-/// Rules, in order:
-/// 1. `digest_match` is [`Outcome::Pass`], whatever the process states are.
-/// 2. The fetcher exited before convergence is [`Outcome::DeadProcess`].
-/// 3. The fetcher is alive: progress means [`Outcome::FetchStall`] (the app
-///    is working but the digest never converges), no progress means
-///    [`Outcome::HungProcess`] (the functional zombie: alive, app stopped).
-/// 4. The fetcher never started because the seeder never produced a share
-///    key. The same process-state rules apply to the seeder as the subject:
-///    exited is [`Outcome::DeadProcess`], alive without progress is
-///    [`Outcome::HungProcess`], alive with progress is [`Outcome::FetchStall`]
-///    (the app is working but convergence never happens).
+/// Classify a run into an [`Outcome`] from its observable facts.
 pub fn classify(input: &ClassificationInput) -> Outcome {
     if input.digest_match {
         return Outcome::Pass;

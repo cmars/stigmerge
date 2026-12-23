@@ -1,4 +1,4 @@
-//! Fault-injection tests pinning the resilience mechanisms this sprint adds.
+//! Fault-injection tests for the resilience mechanisms.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,8 +68,8 @@ async fn test_retry_cancel_interrupts_hung_attempt() {
     let mut rc = StubRoutingContext::new(StubAPI::new(veilid_api));
 
     // The attempt calls set_dht_value, but the call can never complete: this
-    // test holds the stub's mutex below, so the call hangs at lock acquisition
-    // — the "stuck holder" hang mode from the design.
+    // test holds the stub's mutex below, so the call hangs at lock acquisition,
+    // the "stuck holder" hang mode.
     rc.set_dht_value = Arc::new(tokio::sync::Mutex::new(|_key, _subkey, _data, _options| {
         panic!("stub set_dht_value must not be reached")
     }));
@@ -297,8 +297,8 @@ async fn test_transient_dht_write_failure_keeps_seeder_running() {
 /// Restarts of a seeder must not poison the piece verifier's handler chain:
 /// every `Seeder::new` subscribes a fresh `PieceStatusNotifier`, and a
 /// restarted task's previous receiver is gone, leaving a dead handler in the
-/// chain. The chain is self-healing — a dead handler's send failure removes it
-/// — so `update_piece` keeps succeeding and statuses keep flowing to the live
+/// chain. The chain is self-healing: a dead handler's send failure removes it,
+/// so `update_piece` keeps succeeding and statuses keep flowing to the live
 /// seeder across restarts.
 #[tokio::test]
 async fn test_seeder_restart_keeps_piece_statuses_flowing() {
@@ -348,7 +348,7 @@ async fn test_seeder_restart_keeps_piece_statuses_flowing() {
     let block_request_rx = Arc::new(block_request_rx);
 
     // "Restart" the seeder RESTARTS times: every construction subscribes a
-    // fresh status notifier, and dropping an instance drops its receiver —
+    // fresh status notifier, and dropping an instance drops its receiver,
     // exactly what a task restart does to the verifier's chain.
     for _ in 0..RESTARTS - 1 {
         let seeder = Seeder::new(
@@ -580,7 +580,7 @@ async fn test_stranded_lease_reclaimed() {
     manager.add_peer(&peer_key, &have_map).await;
 
     // A fetch task acquires a lease and then dies holding it: the lease is never
-    // released, stranding piece 0 in `active_leases` — no longer wanted, no
+    // released, stranding piece 0 in `active_leases`, no longer wanted, no
     // longer fetched.
     let lease = manager
         .acquire_lease(&peer_key)
@@ -606,7 +606,7 @@ async fn test_stranded_lease_reclaimed() {
 /// The gossip digest gate runs after resolution: the index digest only exists
 /// once the share resolves, so the enforceable point is post-resolution. An
 /// advertised share key whose index digest differs from the one we want must be
-/// rejected — the resolver aborts before reading that share's have map or
+/// rejected: the resolver aborts before reading that share's have map or
 /// watching it, and the peer is not chased.
 #[tokio::test]
 async fn test_index_digest_mismatch_rejects_peer() {
@@ -950,10 +950,10 @@ async fn test_key_not_found_drops_peer_without_retry() {
     );
 }
 
-/// The have map must survive the subscription race that stranded fetchers in
-/// T9: every piece update lands before the seeder subscribes — the old
+/// The have map must survive the subscription race that stranded fetchers:
+/// every piece update lands before the seeder subscribes. The old
 /// `Share::start` verify loop ran in the same task before the seeder was first
-/// polled — and the verifier delivers a completed piece only to handlers
+/// polled, and the verifier delivers a completed piece only to handlers
 /// subscribed at that instant. The production ordering constructs the seeder
 /// (which subscribes), re-verifies every piece, and only then runs; the
 /// re-verification must still publish every piece. Neutralizing the
@@ -977,7 +977,7 @@ async fn test_seeder_republishes_pieces_verified_before_subscription() {
 
     // Reproduce the race: every piece update lands before the seeder
     // subscribes, exactly as Share::start's verify loop did. These statuses
-    // are recorded but never delivered — no handler exists yet.
+    // are recorded but never delivered: no handler exists yet.
     for (piece_index, piece) in share.want_index.payload().pieces().iter().enumerate() {
         for block_index in 0..piece.block_count() {
             verifier
@@ -1204,7 +1204,7 @@ async fn test_restarted_seeder_serves_previously_published_pieces() {
 /// resolve offers only piece 0, so the pool fetches piece 0 and then stalls on
 /// `NoMatchingPieces`. Once the peer publishes piece 1 and the share is
 /// re-resolved, the fetcher reads the fresh map, fetches the missing piece, and
-/// the index completes — the recovery path must not serve a stale map.
+/// the index completes; the recovery path must not serve a stale map.
 #[tokio::test]
 async fn test_fetcher_completes_when_have_map_completes() {
     // Two pieces of remote content; the fetcher has nothing locally.
@@ -1408,11 +1408,10 @@ async fn test_fetcher_completes_when_have_map_completes() {
 /// A lost block-request reply must not hang the fetcher: `BlockFetcher`
 /// bounds the `app_call` reply wait with `BLOCK_REQUEST_TIMEOUT`, so a peer
 /// that never replies surfaces an error within that bound instead of hanging
-/// the lease join forever (the T9 block-request stall). The stub's `app_call`
-/// never returns here — the test holds the stub's `app_call` mutex, so the
-/// call hangs at lock acquisition, the "stuck holder" hang mode. Without the
-/// bound, `fetch_block` would hang and the test-level timeout below would fire
-/// instead of the fetch failing.
+/// the lease join forever. The stub's `app_call` never returns here: the test
+/// holds the stub's `app_call` mutex, so the call hangs at lock acquisition,
+/// the "stuck holder" hang mode. Without the bound, `fetch_block` would hang
+/// and the test-level timeout below would fire instead of the fetch failing.
 #[tokio::test]
 async fn test_block_request_timeout_bounds_lost_reply() {
     // One block of remote content, used only to build the `RemoteShareInfo`
@@ -1431,8 +1430,8 @@ async fn test_block_request_timeout_bounds_lost_reply() {
     });
 
     // A stub routing context whose `app_call` never returns: hold the stub's
-    // `app_call` mutex so the fetcher's call hangs at lock acquisition — a
-    // lost reply.
+    // `app_call` mutex so the fetcher's call hangs at lock acquisition, a lost
+    // reply.
     let temp_dir = TempDir::new().unwrap();
     let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
     let rc = StubRoutingContext::new(StubAPI::new(veilid_api));

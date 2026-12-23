@@ -72,8 +72,8 @@ async fn main() {
     std::process::exit(code);
 }
 
-/// The stigmerge binary the scripts build and run: the workspace's debug
-/// build, relative to the repo root the wrapper scripts cd to.
+/// The default stigmerge binary: the workspace's debug build, relative to the
+/// repo root.
 fn default_stigmerge_bin() -> PathBuf {
     PathBuf::from("target/debug/stigmerge")
 }

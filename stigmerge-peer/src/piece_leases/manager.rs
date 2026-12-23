@@ -55,8 +55,8 @@ impl Inner {
 
     fn acquire_lease(&mut self, peer_key: &RecordKey) -> Result<PieceLease> {
         // Inline expiry cleanup: a lease whose holder died (panic, abort, or a
-        // dropped fetch JoinSet) would otherwise strand its piece forever — the
-        // piece is no longer wanted and no longer fetched. Reclaim expired
+        // dropped fetch JoinSet) would otherwise strand its piece forever, since
+        // the piece is no longer wanted and no longer fetched. Reclaim expired
         // leases at most once per cleanup_interval so the request below can
         // re-acquire a stranded piece.
         if self.last_cleanup.elapsed() >= self.config.cleanup_interval {

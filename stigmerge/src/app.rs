@@ -166,9 +166,9 @@ impl App {
         }
 
         share.start(cancel.clone()).await?;
-        // Supervision policy (T1 classification) is applied inside Share::join:
-        // Transient restarts the task, Permanent ends the process with
-        // diagnostics naming the task, Cancelled shuts down within a bound.
+        // Supervision policy is applied inside Share::join: Transient restarts
+        // the task, Permanent ends the process with diagnostics naming the
+        // task, Cancelled shuts down within a bound.
         share.join(cancel).await?;
         Ok(())
     }

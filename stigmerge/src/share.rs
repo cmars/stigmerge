@@ -513,8 +513,8 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
     /// factory after a backoff delay, Permanent ends the process with
     /// diagnostics naming the task, and Cancelled shuts down. Each supervised
     /// task gets its own [`stigmerge_peer::Retry`] backoff window as its
-    /// restart budget: restarts are spaced by the growing interval — an error
-    /// escaping a component constructor cannot hot-loop — and once the window
+    /// restart budget: restarts are spaced by the growing interval (an error
+    /// escaping a component constructor cannot hot-loop), and once the window
     /// is exhausted the failure escalates to Permanent. The loop is bounded
     /// after cancellation: once the cancel token fires, tasks get
     /// [`SHARE_SHUTDOWN_TIMEOUT`] to drain before the remainder are aborted, so
@@ -719,7 +719,7 @@ mod tests {
         UpdateHandler,
     };
 
-    /// An error the T1 classification treats as recoverable: the supervisor
+    /// An error the failure classification treats as recoverable: the supervisor
     /// must restart the task through its factory, not end the process.
     fn transient_error() -> anyhow::Error {
         anyhow::Error::new(VeilidAPIError::TryAgain {
@@ -745,9 +745,9 @@ mod tests {
     /// A stub connection whose announcer construction fails permanently:
     /// route creation fails with `VeilidAPIError::Shutdown`, which `?` carries
     /// into the error chain un-wrapped, so `classify` sees it as Permanent and
-    /// construction propagates instead of retrying — the Mode A startup
-    /// failure. The record constructors before it run against the real test
-    /// node, with the DHT value hooks stubbed as `test_announce` does.
+    /// construction propagates instead of retrying. The record constructors
+    /// before it run against the real test node, with the DHT value hooks
+    /// stubbed as `test_announce` does.
     async fn failing_stub_connection(tag: &str) -> (StubConnection, std::path::PathBuf) {
         let dir = std::env::temp_dir()
             .join(format!("stigmerge-modeA-conn-{tag}-{}", std::process::id()));
@@ -822,8 +822,8 @@ mod tests {
         )
         .expect("share");
 
-        // Pin the T1 classification of the injected failure: a Veilid TryAgain
-        // is recoverable, so the supervisor restarts the task.
+        // Pin the failure classification of the injected failure: a Veilid
+        // TryAgain is recoverable, so the supervisor restarts the task.
         assert_eq!(classify(&transient_error()), Failure::Transient);
 
         let factory_calls = Arc::new(AtomicUsize::new(0));
@@ -942,7 +942,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Mode A: when announcer construction fails, `Share::start` returns `Err`
+    /// When announcer construction fails, `Share::start` returns `Err`
     /// and the error path cancels the token, so the app's exit machinery
     /// (the ctrl-c handler awaiting the token, then closing the connection)
     /// completes instead of hanging. The test mirrors `App::run`: a task
@@ -1003,12 +1003,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(seed_dir);
     }
 
-    /// Mode A diagnostic: after `Share::start` returns `Err`, the announcer's
-    /// dead-routes handler must not warn "route change consumer task is dead"
-    /// — a failed startup drops the channel's last receiver before the
-    /// announcer task is ever spawned, and the app is exiting, so the warning
-    /// would bury the real error. On a revert the handler warns and the
-    /// capture catches it.
+    /// After `Share::start` returns `Err`, the announcer's dead-routes handler
+    /// must not warn "route change consumer task is dead": a failed startup
+    /// drops the channel's last receiver before the announcer task is ever
+    /// spawned, and the app is exiting, so the warning would bury the real
+    /// error. On a revert the handler warns and the capture catches it.
     #[tokio::test]
     async fn test_dead_routes_handler_silent_after_failed_start() {
         let (mut conn, dir) = failing_stub_connection("dead-routes").await;
@@ -1059,7 +1058,7 @@ mod tests {
 
     /// A connection stubbed for fetch-mode startup. The bootstrap share's
     /// header, index, and have map are replayed from values materialized on
-    /// the real test node — the pattern `stigmerge_peer`'s resolver tests use,
+    /// the real test node, the pattern `stigmerge_peer`'s resolver tests use,
     /// since `ValueData` has no public constructor. Route imports return a
     /// fixed route so the resolver records the bootstrap share, and update
     /// handlers are captured so the test can drive the resolver's dead-routes
@@ -1110,9 +1109,9 @@ mod tests {
         // compares against the recorded header. A distinct header per read
         // means the refresh's re-read always differs from whatever header was
         // recorded last, so the refresh always proceeds to import and notify.
-        // Five reads fit the test window — bootstrap, add_share, refresh, and
+        // Five reads fit the test window (bootstrap, add_share, refresh, and
         // two from the peer-gossip task's reaction to the refresh's
-        // notification — so six headers are materialized.
+        // notification), so six headers are materialized.
         const HEADER_READS: usize = 6;
         let share_key = real_rc
             .create_dht_record(CRYPTO_KIND_VLD0, DHTSchema::dflt(2).unwrap(), None)
@@ -1304,7 +1303,7 @@ mod tests {
         .expect("the resolver must process the dead-route refresh");
     }
 
-    /// Mode B1: a fetch-mode `Share::start` must not leave a dead fetcher
+    /// A fetch-mode `Share::start` must not leave a dead fetcher
     /// notifier in the resolver's handler chain. `Fetcher::new` subscribes a
     /// resolver notifier; a fetcher constructed outside the supervised factory
     /// drops at the end of the fetch arm and takes its receiver with it, so
@@ -1363,7 +1362,7 @@ mod tests {
             "fetch-mode start must succeed against the stub, got: {start:?}"
         );
 
-        // Startup imports exactly twice — the bootstrap resolve and the
+        // Startup imports exactly twice: the bootstrap resolve and the
         // resolver's `add_share`. Pin that baseline so the import wait below
         // cannot pass before the driven refresh runs.
         assert_eq!(
@@ -1373,13 +1372,13 @@ mod tests {
         );
 
         // Wait for the supervised fetcher to come up: the factory constructs
-        // the fetcher — subscribing its resolver notifier — before `run`
+        // the fetcher (subscribing its resolver notifier) before `run`
         // logs its first state, so seeing the state line proves a live
         // fetcher notifier is in the chain.
         wait_for_log(&captured, "state=Indexing", Duration::from_secs(30)).await;
 
         // Drive a dead remote route through the resolver's dead-routes
-        // handler — the first update handler `Share::start` registers — so
+        // handler (the first update handler `Share::start` registers), so
         // the resolver refreshes the bootstrap share and calls
         // `share_changed`. The stub returns a distinct header per read, so
         // the refresh's re-read differs from the recorded header and the
@@ -1389,7 +1388,7 @@ mod tests {
             ..Default::default()
         };
         handlers.lock().unwrap()[0].route_change(&route_change);
-        // Wait for the refresh's import — the third. The refresh's
+        // Wait for the refresh's import, the third. The refresh's
         // `share_changed` runs synchronously after that import returns, so
         // once the count reaches 3 the notification has already run: a dead
         // notifier in the chain would have logged its closed-channel pair.

@@ -98,8 +98,7 @@ pub enum Status {
 
 impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
     /// Construct a fetcher that owns its status channel. Callers that need
-    /// the status channel to outlive this fetcher instance — a supervised
-    /// factory that restarts the fetcher, for example — should use
+    /// the status channel to outlive this fetcher instance should use
     /// [`Fetcher::new_with_status`] and pass an external sender instead.
     pub async fn new(
         conn: C,
@@ -184,8 +183,7 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                     self.state =
                         match self.state {
                             // Only unrecoverable failures are permanent; a
-                            // transient failure retries with backoff (T1
-                            // classification).
+                            // transient failure retries with backoff.
                             State::Indexing => self.index(cancel_iter).await.map_err(|err| {
                                 match classify(&err) {
                                     Failure::Permanent => backoff::Error::Permanent(err),

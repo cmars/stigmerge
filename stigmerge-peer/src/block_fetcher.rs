@@ -21,16 +21,9 @@ use super::types::FileBlockFetch;
 
 /// Upper bound on a single block-request reply wait.
 ///
-/// A lost reply — a dropped `app_call`, a transient connection error, or a
-/// seeder reply silently dropped in its unjoined reply `JoinSet` — must fail
-/// the fetch within this bound instead of hanging the lease join forever (the
-/// T9 block-request stall). 30 s is ~180x the ~164 ms median DHT latency seen
-/// in e2e logs and 3x the seeder helper's 10 s reply wait, so a slow but
-/// healthy peer is not failed; it equals the fetch pool's 30 s backoff
-/// `max_interval`, so a failed lease retries on the same cadence; and it is
-/// 1/10 of the 300 s `lease_duration`, so the lease never expires mid-fetch.
-/// A lost reply therefore fails well inside the e2e poll budget (~325 s),
-/// leaving room for several release-and-retry recovery cycles.
+/// A lost reply must fail the fetch within this bound instead of hanging the
+/// lease join forever. The bound is generous enough that a slow but healthy
+/// peer is not failed.
 pub const BLOCK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct BlockFetcher<C: Connection> {

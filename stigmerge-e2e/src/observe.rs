@@ -1,10 +1,9 @@
 //! Observation of the stigmerge app's liveness signals.
 //!
-//! App liveness, per the sprint plan, is read from the state files the app
-//! writes (`share_key`, `index_digest` in its state dir) and from log
-//! advancement. A live fetch-mode process after completion is normal, not a
-//! failure: these signals only feed the stall/hang classification, never the
-//! pass verdict.
+//! App liveness is read from the state files the app writes (`share_key`,
+//! `index_digest` in its state dir) and from log advancement. A live fetch-mode
+//! process after completion is normal, not a failure: these signals only feed
+//! the stall/hang classification, never the pass verdict.
 
 use std::{
     collections::HashSet,
@@ -18,8 +17,8 @@ const STATE_FILES: [&str; 2] = ["share_key", "index_digest"];
 /// Read a state file from a stigmerge state dir, returning its trimmed
 /// contents when the file exists and is non-empty.
 ///
-/// The e2e scripts treat an empty `share_key` file as "not yet announced"
-/// (`[ -n "${seed_key}" ]`), so an empty file reads as absent here too.
+/// An empty `share_key` file means "not yet announced", so an empty file
+/// reads as absent.
 pub fn read_state_file(state_dir: &Path, name: &str) -> Option<String> {
     let contents = std::fs::read_to_string(state_dir.join(name)).ok()?;
     let trimmed = contents.trim();
@@ -154,7 +153,7 @@ mod tests {
             read_state_file(dir.path(), "share_key").as_deref(),
             Some("key123")
         );
-        // An empty state file reads as absent, like the scripts' `[ -n ]` check.
+        // An empty state file reads as absent.
         std::fs::write(dir.path().join("share_key"), "").unwrap();
         assert_eq!(read_state_file(dir.path(), "share_key"), None);
     }
