@@ -763,6 +763,193 @@ async fn test_index_digest_mismatch_rejects_peer() {
     );
 }
 
+/// A peer learned by gossip whose records are gone from the network is dropped,
+/// not retried. The failure is the have-map read inside `add_share`: the share
+/// record still resolves, but its paired have-map record was never published, so
+/// veilid answers `KeyNotFound` for the have-map key (the same shape as the
+/// `Key not found: VLD0:<key>` lines in the after-batch seed logs). The gossip
+/// task must treat that as terminal: resolve the dead key once, record no peer,
+/// chase no peer, and schedule no backoff retry. Reverting the `is_key_not_found`
+/// drop in `add_known_peer` makes the error transient, so `backoff_retry!` draws
+/// intervals and re-reads the have map until the window exhausts, and both the
+/// single-read and no-retry assertions below then fail.
+#[tokio::test]
+async fn test_key_not_found_drops_peer_without_retry() {
+    // One content: the share the dead peer advertises. The resolver is ungated
+    // ([0u8; 32]) so the digest gate passes and resolution reaches the have-map
+    // read, where the key-not-found is injected.
+    let advertised_file = temp_file(0x5au8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS);
+    let advertised_index = Indexer::from_file(advertised_file.path())
+        .await
+        .expect("indexer")
+        .index()
+        .await
+        .expect("index");
+
+    // A stub connection serving the advertised share's DHT values locally and
+    // recording every read, watch, and app message.
+    let temp_dir = TempDir::new().unwrap();
+    let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+    let real_rc = veilid_api.routing_context().unwrap();
+    let mut api = StubAPI::new(veilid_api);
+    api.import_remote_private_route = Arc::new(std::sync::Mutex::new(|_route_data| {
+        Ok(RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0u8; 32])))
+    }));
+    let mut rc = StubRoutingContext::new(api);
+
+    let get_dht_calls: Arc<std::sync::Mutex<Vec<(RecordKey, u32)>>> =
+        Arc::new(std::sync::Mutex::new(vec![]));
+    let (advertised_key, have_map_key) = stub_share_reads(
+        real_rc.clone(),
+        &mut rc,
+        &advertised_index,
+        None,
+        get_dht_calls.clone(),
+    )
+    .await;
+
+    // Read the share's header and index values back so the override below can
+    // keep serving them; the have-map key is the one that is gone.
+    let mut share_values = std::collections::HashMap::new();
+    for subkey in 0..2u32 {
+        let value = real_rc
+            .get_dht_value(advertised_key.clone(), subkey, false)
+            .await
+            .unwrap()
+            .expect("local DHT value");
+        share_values.insert((advertised_key.clone(), subkey), value);
+    }
+
+    // The have-map read fails with `KeyNotFound`: the share record resolves, but
+    // its paired have-map record was never published. This is the same error the
+    // production `open_dht_record`/`read_keys` path surfaces for a missing
+    // have-map record; `is_key_not_found` matches it anywhere in the chain.
+    {
+        let have_map_key = have_map_key.clone();
+        let get_dht_calls = get_dht_calls.clone();
+        rc.get_dht_value = Arc::new(tokio::sync::Mutex::new(move |key: RecordKey, subkey, _| {
+            get_dht_calls.lock().unwrap().push((key.clone(), subkey));
+            if key == have_map_key {
+                return Err(VeilidAPIError::key_not_found(key.opaque()));
+            }
+            Ok(share_values.get(&(key, subkey)).cloned())
+        }));
+    }
+
+    let watch_calls: Arc<std::sync::Mutex<Vec<RecordKey>>> =
+        Arc::new(std::sync::Mutex::new(vec![]));
+    {
+        let watch_calls = watch_calls.clone();
+        rc.watch_dht_values = Arc::new(tokio::sync::Mutex::new(move |key: RecordKey, _, _, _| {
+            watch_calls.lock().unwrap().push(key);
+            Ok(true)
+        }));
+    }
+    let app_messages: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(vec![]));
+    {
+        let app_messages = app_messages.clone();
+        rc.app_message = Arc::new(tokio::sync::Mutex::new(move |_target, message| {
+            app_messages.lock().unwrap().push(message);
+            Ok(())
+        }));
+    }
+    let mut conn = StubConnection::new(rc);
+    conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+    let resolver = ShareResolver::new_task(
+        conn.clone(),
+        advertised_file.path().parent().unwrap(),
+        [0u8; 32],
+    );
+
+    let local_share = LocalShareInfo {
+        key: RecordKey::new(CRYPTO_KIND_VLD0, BareRecordKey::default()),
+        header: Header::new([0xab; 32], 42, 1, [0xcd; 99].as_slice(), None, None),
+        want_index: advertised_index.clone(),
+        want_index_digest: [0u8; 32],
+        root: advertised_file.path().parent().unwrap().to_path_buf(),
+    };
+
+    // Drive the gossip task through its run loop so the `backoff_retry!` around
+    // `add_known_peer` is exercised: a reverted drop would draw backoff intervals
+    // here, which the no-retry assertion below observes.
+    let (advertise_peer_tx, advertise_peer_rx) = flume::unbounded();
+    let peer_gossip = PeerGossip::new(
+        conn.clone(),
+        local_share,
+        resolver,
+        Arc::new(advertise_peer_rx),
+    )
+    .await
+    .expect("peer gossip");
+
+    let cancel = CancellationToken::new();
+    // A fast window so a reverted retry exhausts quickly instead of hanging.
+    let backoff = RecordingBackoff::new(Duration::from_millis(10), Some(Duration::from_millis(100)));
+    let retry = Retry(Arc::new(tokio::sync::Mutex::new(backoff.clone())));
+    let cancel_for_task = cancel.clone();
+    let run_handle = tokio::spawn(async move {
+        peer_gossip.run(cancel_for_task, retry).await
+    });
+
+    advertise_peer_tx
+        .send(proto::AdvertisePeerRequest {
+            key: advertised_key.clone(),
+        })
+        .expect("send advertise request");
+
+    // Bound the whole observation so a revert fails rather than hangs: the task
+    // must attempt the dead key, and any retry it schedules must occur within the
+    // fast backoff window.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        // Wait for the dead key's have-map read to be attempted at least once.
+        loop {
+            let attempted = get_dht_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(key, _)| key == &have_map_key);
+            if attempted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Let a reverted task exhaust its retries inside the backoff window.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await
+    .expect("the gossip task must attempt the dead key within the bound, not hang");
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), run_handle).await;
+
+    // The dead peer is dropped after a single resolve attempt: its have-map is
+    // read exactly once and no backoff retry is scheduled. A revert would retry
+    // until the window exhausts, drawing intervals and re-reading the have map.
+    let have_map_reads = get_dht_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| key == &have_map_key)
+        .count();
+    assert_eq!(
+        have_map_reads, 1,
+        "the dead key must be resolved exactly once, not retried"
+    );
+    assert!(
+        backoff.drawn.lock().unwrap().is_empty(),
+        "no backoff retry may be scheduled for a dropped peer (a revert retries the dead key)"
+    );
+    assert!(
+        app_messages.lock().unwrap().is_empty(),
+        "the dead peer must not be chased"
+    );
+    assert!(
+        watch_calls.lock().unwrap().is_empty(),
+        "the dead share must not be watched"
+    );
+}
+
 /// The have map must survive the subscription race that stranded fetchers in
 /// T9: every piece update lands before the seeder subscribes — the old
 /// `Share::start` verify loop ran in the same task before the seeder was first

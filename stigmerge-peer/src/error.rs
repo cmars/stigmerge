@@ -93,6 +93,21 @@ pub fn index_digest_mismatch(e: &Error) -> Option<&IndexDigestMismatch> {
     None
 }
 
+/// True when a record read failed because the record is reported gone from the network.
+///
+/// veilid answers `KeyNotFound` only after a node has explicitly said the record does not
+/// exist; an offline node or a fanout nobody answered surfaces as `TryAgain`, which stays
+/// retryable. Callers therefore treat this as terminal and drop the peer instead of
+/// retrying the dead key.
+pub fn is_key_not_found(e: &Error) -> bool {
+    for cause in e.chain() {
+        if let Some(VeilidAPIError::KeyNotFound { .. }) = cause.downcast_ref::<VeilidAPIError>() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_unrecoverable(e: &Error) -> bool {
     for cause in e.chain() {
         if cause.downcast_ref::<Unrecoverable>().is_some() {

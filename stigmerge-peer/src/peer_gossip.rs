@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::{select, sync::Mutex, time::interval};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, instrument, trace, warn};
+use tracing::{debug, error, instrument, trace, warn};
 use veilid_core::{RecordKey, RouteId, Target, Timestamp, TimestampDuration, VeilidAppMessage};
 use veilnet::{
     connection::{RoutingContext, UpdateHandler},
@@ -10,6 +10,7 @@ use veilnet::{
 };
 
 use crate::{
+    error::is_key_not_found,
     index_digest_mismatch,
     proto::{self, AdvertisePeerRequest, Decoder, Encoder, PeerInfo, Request},
     record::{StablePeersRecord, StableShareRecord},
@@ -153,6 +154,13 @@ impl<C: Connection + Send + Sync + 'static> PeerGossipInner<C> {
             // offering different content is not advertised to.
             let remote_share = match self.share_resolver.add_share(known_peer).await {
                 Ok(remote_share) => remote_share,
+                Err(err) if is_key_not_found(&err) => {
+                    debug!(
+                        ?known_peer,
+                        "known peer's records are gone from the network; not advertising to it"
+                    );
+                    continue;
+                }
                 Err(err) if index_digest_mismatch(&err).is_some() => {
                     trace!(
                         ?known_peer,
@@ -240,6 +248,15 @@ impl<C: Connection + Send + Sync + 'static> PeerGossipInner<C> {
             // peer and chased.
             let remote_share = match self.share_resolver.add_share(key).await {
                 Ok(remote_share) => remote_share,
+                Err(err) if is_key_not_found(&err) => {
+                    // Records are gone: retrying would re-resolve the dead key until
+                    // the backoff window exhausts, so drop the peer instead.
+                    warn!(
+                        ?key,
+                        "peer's records are gone from the network; dropping peer instead of retrying",
+                    );
+                    return Ok(());
+                }
                 Err(err) => match index_digest_mismatch(&err) {
                     Some(mismatch) => {
                         warn!(
@@ -268,6 +285,10 @@ impl<C: Connection + Send + Sync + 'static> PeerGossipInner<C> {
                 // offering different content is skipped instead of resolved,
                 // recorded, and watched.
                 if let Err(err) = self.share_resolver.add_share(peer.key()).await {
+                    if is_key_not_found(&err) {
+                        debug!(peer_key = ?peer.key(), "peer of a peer is gone from the network; skipping");
+                        continue;
+                    }
                     if index_digest_mismatch(&err).is_some() {
                         trace!(peer_key = ?peer.key(), "skipping peer with a different index digest");
                         continue;
