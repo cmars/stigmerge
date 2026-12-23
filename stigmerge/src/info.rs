@@ -1,9 +1,9 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
 use stigmerge_peer::{
     record::{StableHaveMap, StablePeersRecord},
-    share_resolver::ShareResolver,
+    share_resolver::{dead_routes_update_handler, ShareResolver},
     Retry,
 };
 use tokio_util::sync::CancellationToken;
@@ -19,8 +19,13 @@ pub(crate) async fn share_info<C: Connection + Clone + Send + Sync + 'static>(
         conn.require_attachment().await?;
     }
     let retry = Retry::default();
-    let (share_resolver, resolver_task) =
-        ShareResolver::new_task(cancel.child_token(), retry, conn.clone(), path);
+    let (dead_routes_handler, dead_routes_rx) = dead_routes_update_handler(cancel.child_token());
+    conn.add_update_handler(dead_routes_handler);
+    // The info command reports whatever share the key names: no wanted index
+    // digest, so the resolver accepts any share.
+    let share_resolver = ShareResolver::new_task(conn.clone(), path, [0u8; 32]);
+    let resolver_task =
+        share_resolver.task_future(cancel.child_token(), retry, Arc::new(dead_routes_rx));
     let remote_share = share_resolver.add_share(&share_key.parse()?).await?;
 
     #[derive(Debug)]
@@ -101,6 +106,6 @@ pub(crate) async fn share_info<C: Connection + Clone + Send + Sync + 'static>(
 
     cancel.cancel();
     conn.close().await?;
-    resolver_task.await??;
+    resolver_task.await?;
     Ok(())
 }

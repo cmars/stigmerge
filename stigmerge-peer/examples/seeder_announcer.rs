@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use stigmerge_fileindex::Indexer;
-use stigmerge_peer::peer_gossip::PeerGossip;
+use stigmerge_peer::peer_gossip::{advertise_peer_handler, PeerGossip};
 //use stigmerge_peer::peer_gossip::PeerGossip;
 use tokio::select;
 use tokio::sync::RwLock;
@@ -14,9 +14,13 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use stigmerge_peer::seeder::Seeder;
-use stigmerge_peer::share_announcer::ShareAnnouncer;
-use stigmerge_peer::share_resolver::ShareResolver;
+use stigmerge_peer::seeder::{block_request_handler, Seeder};
+use stigmerge_peer::share_announcer::{
+    dead_routes_update_handler as announcer_dead_routes_handler, ShareAnnouncer,
+};
+use stigmerge_peer::share_resolver::{
+    dead_routes_update_handler as resolver_dead_routes_handler, ShareResolver,
+};
 use stigmerge_peer::types::PieceState;
 use stigmerge_peer::{new_connection, piece_verifier};
 use stigmerge_peer::{Error, Retry};
@@ -62,8 +66,18 @@ async fn main() -> std::result::Result<(), Error> {
     let mut tasks = JoinSet::new();
 
     // Announce the share
-    let share_announcer =
-        ShareAnnouncer::new(cancel.clone(), retry.clone(), conn.clone(), index.clone()).await?;
+    let announcer_handler_token = cancel.child_token();
+    let (announcer_dead_routes_handler, announcer_dead_routes_rx) =
+        announcer_dead_routes_handler(announcer_handler_token.clone());
+    veilnet::Connection::add_update_handler(&conn, announcer_dead_routes_handler);
+    let share_announcer = ShareAnnouncer::new(
+        announcer_handler_token,
+        retry.clone(),
+        conn.clone(),
+        index.clone(),
+        Arc::new(announcer_dead_routes_rx),
+    )
+    .await?;
     let share_info = share_announcer.share_info().await;
     tasks.spawn(share_announcer.run());
 
@@ -75,14 +89,26 @@ async fn main() -> std::result::Result<(), Error> {
     let verifier = piece_verifier::PieceVerifier::new(shared_index.clone()).await;
 
     // Set up share resolver
-    let (share_resolver, resolver_task) =
-        ShareResolver::new_task(cancel.clone(), retry.clone(), conn.clone(), index.root());
-    tasks.spawn(async move {
-        resolver_task.await??;
-        Ok(())
-    });
+    let (resolver_dead_routes_handler, resolver_dead_routes_rx) =
+        resolver_dead_routes_handler(cancel.child_token());
+    veilnet::Connection::add_update_handler(&conn, resolver_dead_routes_handler);
+    let share_resolver = ShareResolver::new_task(conn.clone(), index.root(), [0u8; 32]);
+    let resolver_task = share_resolver.task_future(
+        cancel.clone(),
+        retry.clone(),
+        Arc::new(resolver_dead_routes_rx),
+    );
+    tasks.spawn(resolver_task);
 
-    let peer_gossip = PeerGossip::new(conn.clone(), share_info.clone(), share_resolver).await?;
+    let (advertise_peer_handler, advertise_peer_rx) = advertise_peer_handler();
+    veilnet::Connection::add_update_handler(&conn, advertise_peer_handler);
+    let peer_gossip = PeerGossip::new(
+        conn.clone(),
+        share_info.clone(),
+        share_resolver,
+        Arc::new(advertise_peer_rx),
+    )
+    .await?;
     tasks.spawn(peer_gossip.run(cancel.clone(), retry.clone()));
 
     // Set up the seeder
@@ -98,7 +124,15 @@ async fn main() -> std::result::Result<(), Error> {
     //    WithVeilidConnection::new(node.clone(), conn_state.clone()),
     //);
 
-    let seeder = Seeder::new(conn, share_info, verifier.clone()).await?;
+    let (block_req_handler, block_request_rx) = block_request_handler(cancel.child_token());
+    veilnet::Connection::add_update_handler(&conn, block_req_handler);
+    let seeder = Seeder::new(
+        conn,
+        share_info,
+        verifier.clone(),
+        Arc::new(block_request_rx),
+    )
+    .await?;
     tasks.spawn(seeder.run(cancel.clone(), retry.clone()));
 
     // Verify the index, notifying seeder of verified pieces

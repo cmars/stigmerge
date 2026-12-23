@@ -16,7 +16,7 @@ use veilnet::Connection;
 
 use crate::block_fetcher::BlockFetcher;
 use crate::content_addressable::ContentAddressable;
-use crate::error::{CancelError, Unrecoverable};
+use crate::error::{classify, CancelError, Failure, Unrecoverable};
 use crate::piece_leases::{
     self, CompletionResult, FailureReason, LeaseManagerConfig, PieceLease, PieceLeaseManager,
     RejectedReason,
@@ -97,6 +97,9 @@ pub enum Status {
 }
 
 impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
+    /// Construct a fetcher that owns its status channel. Callers that need
+    /// the status channel to outlive this fetcher instance should use
+    /// [`Fetcher::new_with_status`] and pass an external sender instead.
     pub async fn new(
         conn: C,
         share: LocalShareInfo,
@@ -104,7 +107,31 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
         share_resolver: ShareResolver<C>,
         initial_shares: Vec<RemoteShareInfo>,
     ) -> Self {
-        let (status_tx, status_rx) = watch::channel(Status::NotStarted);
+        let (status_tx, _status_rx) = watch::channel(Status::NotStarted);
+        Self::new_with_status(
+            status_tx,
+            conn,
+            share,
+            piece_verifier,
+            share_resolver,
+            initial_shares,
+        )
+        .await
+    }
+
+    /// Construct a fetcher that reports progress through an external status
+    /// channel. The caller keeps a sender clone so the channel outlives this
+    /// fetcher instance across restarts; the fetcher's receiver subscribes to
+    /// that channel.
+    pub async fn new_with_status(
+        status_tx: watch::Sender<Status>,
+        conn: C,
+        share: LocalShareInfo,
+        piece_verifier: PieceVerifier,
+        share_resolver: ShareResolver<C>,
+        initial_shares: Vec<RemoteShareInfo>,
+    ) -> Self {
+        let status_rx = status_tx.subscribe();
 
         let (share_notifier, remote_share_rx) = ShareNotifier::new("fetcher");
         share_resolver.subscribe(Box::new(share_notifier)).await;
@@ -153,23 +180,30 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                 retry,
                 {
                     let cancel_iter = cancel.clone();
-                    self.state = match self.state {
-                        // TODO: map permanent errors
-                        State::Indexing => self
-                            .index(cancel_iter)
-                            .await
-                            .map_err(backoff::Error::Permanent)?,
-                        State::Planning { ref have_index } => self
-                            .plan(cancel_iter, have_index.clone())
-                            .await
-                            .map_err(backoff::Error::Permanent)?,
-                        State::Fetching => self.fetch(cancel_iter).await?,
-                        State::Done => {
-                            info!("done");
-                            cancel.cancelled().await;
-                            return Ok(());
-                        }
-                    };
+                    self.state =
+                        match self.state {
+                            // Only unrecoverable failures are permanent; a
+                            // transient failure retries with backoff.
+                            State::Indexing => self.index(cancel_iter).await.map_err(|err| {
+                                match classify(&err) {
+                                    Failure::Permanent => backoff::Error::Permanent(err),
+                                    Failure::Transient | Failure::Cancelled => err.into(),
+                                }
+                            })?,
+                            State::Planning { ref have_index } => self
+                                .plan(cancel_iter, have_index.clone())
+                                .await
+                                .map_err(|err| match classify(&err) {
+                                    Failure::Permanent => backoff::Error::Permanent(err),
+                                    Failure::Transient | Failure::Cancelled => err.into(),
+                                })?,
+                            State::Fetching => self.fetch(cancel_iter).await?,
+                            State::Done => {
+                                info!("done");
+                                cancel.cancelled().await;
+                                return Ok(());
+                            }
+                        };
                 },
                 {
                     self.conn.reset().await?;
@@ -384,7 +418,15 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                     };
                     share_tasks.remove(&remote_share_key);
 
+                    // Re-resolving reads the peer's current have map (the
+                    // resolver does not serve a cached share). Register it
+                    // before the restarted pool asks for leases, so the pool
+                    // does not race the resolver's notification back through
+                    // the fetch loop with a stale or missing map.
                     let remote_share = self.share_resolver.add_share(&remote_share_key).await?;
+                    self.piece_lease_manager
+                        .add_peer(&remote_share.key, &remote_share.have_map)
+                        .await;
                     let pool = FetchPool::new(FetchPoolParams {
                         conn: self.conn.clone(),
                         local_share: self.share.clone(),
@@ -496,7 +538,24 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
                                     continue;
                                 }
                                 Err(err) => {
-                                    self.piece_lease_manager.release_piece(lease.piece_index(), CompletionResult::Failure(FailureReason::NetworkError)).await?;
+                                    // After expiry reclamation this release can
+                                    // fail with LeaseNotFound: the piece is
+                                    // already back in `wanted`, so log it and
+                                    // let the fetch loop restart the pool rather
+                                    // than ending the pool on a stale lease.
+                                    if let Err(release_err) = self.piece_lease_manager
+                                        .release_piece(
+                                            lease.piece_index(),
+                                            CompletionResult::Failure(FailureReason::NetworkError),
+                                        )
+                                        .await
+                                    {
+                                        warn!(
+                                            ?release_err,
+                                            piece_index = lease.piece_index(),
+                                            "failed to release lease after fetch failure"
+                                        );
+                                    }
                                     return Err(err);
                                 }
                             }
@@ -538,6 +597,13 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
                 block_index,
             })?;
         }
+        // Close the channel once every block of the piece is queued: when the
+        // buffer drains, `recv_async` returns Disconnected and a fetcher task
+        // finishes. Leaving the sender alive would park the remaining tasks on
+        // `recv_async` forever, so one failed block fetch (e.g. a block-request
+        // timeout) could hang the lease join on a sibling that will never
+        // receive another block.
+        drop(blocks_tx);
 
         // Five concurrent block fetchers
         let mut tasks = JoinSet::new();
@@ -551,27 +617,33 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
             tasks.spawn(async move {
                 let mut block_fetcher = BlockFetcher::new(conn, local_root);
                 loop {
-                    select! {
-                        _ = cancel.cancelled() => {
-                            return Err(CancelError.into());
+                    let block_fetch = select! {
+                        _ = cancel.cancelled() => return Err(CancelError.into()),
+                        res = blocks_rx.recv_async() => match res {
+                            Ok(block_fetch) => block_fetch,
+                            // Channel closed: every block of the piece has been
+                            // queued (and likely fetched by a sibling); done.
+                            // `RecvError` has only the `Disconnected` variant.
+                            Err(flume::RecvError::Disconnected) => return Ok(()),
+                        },
+                    };
+                    // Cover the block fetch with cancellation as well as the
+                    // fetcher's own request timeout, so a hung or slow peer
+                    // reply cannot keep this task (and the lease join) alive
+                    // past cancellation.
+                    let result = select! {
+                        _ = cancel.cancelled() => return Err(CancelError.into()),
+                        result = block_fetcher.fetch_block(remote_share.clone(), &block_fetch, true) => result,
+                    };
+                    match result {
+                        Ok((piece_state, _)) => {
+                            piece_verifier.update_piece(piece_state).await?;
                         }
-                        res = blocks_rx.recv_async() => {
-                            let block_fetch = res?;
-                            match block_fetcher.fetch_block(remote_share.clone(), &block_fetch, true).await {
-                                Ok((piece_state, _)) => {
-                                    piece_verifier.update_piece(piece_state).await?;
-                                }
-                                Err(err) => {
-                                    return Err(err);
-                                }
-                            }
-                            if blocks_rx.is_empty() {
-                                return Ok(());
-                            }
+                        Err(err) => {
+                            return Err(err);
                         }
                     }
                 }
-
             });
         }
 

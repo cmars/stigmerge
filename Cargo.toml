@@ -4,6 +4,7 @@ members = [
     "stigmerge-fileindex",
     "stigmerge-peer",
     "stigmerge",
+    "stigmerge-e2e",
 ]
 
 [workspace.package]

@@ -1,0 +1,23 @@
+[package]
+name = "stigmerge-e2e"
+description = "E2E scenario runner with failure classification for the stigmerge e2e scripts"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+version = "0.0.0"
+# The e2e runner is a test instrument, not a released package: keep
+# release-plz and cargo-dist from treating it as a release target.
+publish = false
+
+[[bin]]
+name = "stigmerge-e2e"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

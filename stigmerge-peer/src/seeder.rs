@@ -22,7 +22,7 @@ use crate::{
     piece_verifier::{PieceStatus, PieceStatusNotifier, PieceVerifier},
     proto::{self, BlockRequest, Decoder},
     record::StableHaveMap,
-    types::LocalShareInfo,
+    types::{LocalShareInfo, PieceState},
     Result, Retry,
 };
 
@@ -30,33 +30,84 @@ pub struct Seeder<C: Connection> {
     verifier: PieceVerifier,
     verified_rx: flume::Receiver<PieceStatus>,
     have_map: StableHaveMap,
+    block_request_rx: Arc<flume::Receiver<(OperationId, BlockRequest)>>,
 
     inner: Arc<Mutex<SeederInner<C>>>,
 }
 
+/// Create the seeder's block-request update handler and its channel.
+/// `Share::start` registers the handler on the connection exactly once; the
+/// channel is shared across task restarts, so restarts never stack update
+/// handlers on the shared connection.
+pub fn block_request_handler(
+    cancel: CancellationToken,
+) -> (
+    Box<dyn UpdateHandler + Send + Sync>,
+    flume::Receiver<(OperationId, BlockRequest)>,
+) {
+    let (handler, rx) = BlockRequestHandler::new(cancel);
+    (Box::new(handler), rx)
+}
+
 impl<C: Connection + Send + Sync + 'static> Seeder<C> {
-    pub async fn new(mut conn: C, share: LocalShareInfo, verifier: PieceVerifier) -> Result<Self> {
+    /// Construct the seeder. The block-request update handler is created by
+    /// [`block_request_handler`] and registered on the connection once by
+    /// `Share::start`; restarting the seeder task reuses the same channel, so
+    /// restarts never stack update handlers. The have map is loaded from the
+    /// record before the first status arrives, so a restarted seeder resumes
+    /// from the pieces it published before instead of starting empty.
+    pub async fn new(
+        mut conn: C,
+        share: LocalShareInfo,
+        verifier: PieceVerifier,
+        block_request_rx: Arc<flume::Receiver<(OperationId, BlockRequest)>>,
+    ) -> Result<Self> {
         let (status_handler, verified_rx) = PieceStatusNotifier::new();
         verifier.subscribe(Box::new(status_handler)).await;
 
-        let have_map = StableHaveMap::new_local(&mut conn, &share.want_index).await?;
+        let mut have_map = StableHaveMap::new_local(&mut conn, &share.want_index).await?;
+        have_map.load_existing(&mut conn).await?;
 
         Ok(Seeder {
             verifier,
             verified_rx,
             have_map,
+            block_request_rx,
             inner: Arc::new(Mutex::new(SeederInner::new(conn, share))),
         })
     }
 
+    /// Verify every piece of the seeded content and feed the results to the
+    /// piece verifier. The caller must run this only after [`Seeder::new`]
+    /// subscribed: the verifier delivers a completed piece only to handlers
+    /// subscribed at that instant, so pieces verified earlier would be recorded
+    /// but never reach the seeder's have map, stranding fetchers on an empty
+    /// map. Re-running it on a task restart is safe: verification is
+    /// idempotent, and [`StableHaveMap::sync`] skips a write that would not
+    /// change the published map.
+    #[instrument(skip_all, err)]
+    pub async fn verify_all_pieces(&self) -> Result<()> {
+        let pieces = self
+            .inner
+            .lock()
+            .await
+            .share
+            .want_index
+            .payload()
+            .pieces()
+            .clone();
+        for (piece_index, piece) in pieces.iter().enumerate() {
+            for block_index in 0..piece.block_count() {
+                let piece_state =
+                    PieceState::new(0, piece_index, 0, piece.block_count(), block_index);
+                self.verifier.update_piece(piece_state).await?;
+            }
+        }
+        Ok(())
+    }
+
     #[instrument(skip_all, err)]
     pub async fn run(mut self, cancel: CancellationToken, retry: Retry) -> Result<()> {
-        let block_request_rx = {
-            let inner = self.inner.lock().await;
-            let (block_req_handler, block_request_rx) = BlockRequestHandler::new(cancel.clone());
-            inner.conn.add_update_handler(Box::new(block_req_handler));
-            block_request_rx
-        };
         let mut tasks = JoinSet::new();
         let mut have_map_sync_interval = interval(Duration::from_secs(30));
         loop {
@@ -78,15 +129,22 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
 
                         }
                         Ok(piece_state) => {
-                            let piece_index = piece_state.piece_index().try_into().unwrap();
-                            self.have_map.update_piece(piece_index, true).await?;
-                            if piece_state.index_complete() {
-                                self.have_map.sync(&mut self.inner.lock().await.conn).await?;
-                            }
+                            // A failed DHT write must retry, not end the seeder:
+                            // the have-map update and sync go through backoff
+                            // retry so a transient error is retried in place.
+                            backoff_retry!(cancel, retry, {
+                                let piece_index = piece_state.piece_index().try_into().unwrap();
+                                self.have_map.update_piece(piece_index, true).await?;
+                                if piece_state.index_complete() {
+                                    self.have_map
+                                        .sync(&mut self.inner.lock().await.conn)
+                                        .await?;
+                                }
+                            })?;
                         }
                     };
                 }
-                res = block_request_rx.recv_async() => {
+                res = self.block_request_rx.recv_async() => {
                     let (app_call_id, block_req) = res?;
                     backoff_retry!(cancel, retry, {
                         let block_req = block_req.clone();
@@ -122,7 +180,10 @@ impl<C: Connection + Send + Sync + 'static> Seeder<C> {
                     })?;
                 }
                 _ = have_map_sync_interval.tick() => {
-                    self.have_map.sync(&mut self.inner.lock().await.conn).await?;
+                    // A failed DHT write must retry, not end the seeder.
+                    backoff_retry!(cancel, retry, {
+                        self.have_map.sync(&mut self.inner.lock().await.conn).await?;
+                    })?;
                 }
             }
         }
@@ -151,14 +212,13 @@ impl UpdateHandler for BlockRequestHandler {
     fn app_call(&self, app_call: &VeilidAppCall) {
         match proto::Request::decode(app_call.message()) {
             Ok(proto::Request::BlockRequest(block_req)) => {
-                let _ = self
-                    .block_request_tx
-                    .send((app_call.id(), block_req))
-                    .map_err(|err| {
-                        error!(?err, "send block request to seeder");
-                        self.cancel.cancel();
-                        err
-                    });
+                // A SendError means the seeder's run loop is already dead;
+                // cancelling here would turn one dead task into an app-wide
+                // shutdown, so the handler logs the dead consumer and leaves
+                // the supervision response to the supervisor.
+                if let Err(err) = self.block_request_tx.send((app_call.id(), block_req)) {
+                    error!(?err, "block request consumer task is dead");
+                }
             }
             Ok(_) => {}
             Err(err) => {

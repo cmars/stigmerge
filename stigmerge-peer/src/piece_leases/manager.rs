@@ -16,6 +16,10 @@ struct Inner {
     /// Configuration for the lease manager
     config: LeaseManagerConfig,
 
+    /// When expired leases were last reclaimed; reclamation runs at most once
+    /// per `cleanup_interval`
+    last_cleanup: Instant,
+
     /// Pieces that still need to be downloaded
     wanted: HashSet<usize>,
 
@@ -33,6 +37,7 @@ impl Inner {
     fn new(config: LeaseManagerConfig) -> Self {
         Self {
             config,
+            last_cleanup: Instant::now(),
             wanted: HashSet::new(),
             peer_has: HashMap::new(),
             active_leases: HashMap::new(),
@@ -49,6 +54,15 @@ impl Inner {
     }
 
     fn acquire_lease(&mut self, peer_key: &RecordKey) -> Result<PieceLease> {
+        // Inline expiry cleanup: a lease whose holder died (panic, abort, or a
+        // dropped fetch JoinSet) would otherwise strand its piece forever, since
+        // the piece is no longer wanted and no longer fetched. Reclaim expired
+        // leases at most once per cleanup_interval so the request below can
+        // re-acquire a stranded piece.
+        if self.last_cleanup.elapsed() >= self.config.cleanup_interval {
+            self.last_cleanup = Instant::now();
+            self.cleanup_expired_leases();
+        }
         let piece_index = self.pop_piece(peer_key)?;
         let lease = PieceLease {
             piece_index,
@@ -93,6 +107,22 @@ impl Inner {
         };
 
         Ok(score)
+    }
+
+    /// Reclaim expired leases: each expired lease's piece returns to the wanted
+    /// set and the holding peer's ranking records an expiry.
+    fn cleanup_expired_leases(&mut self) {
+        let expired: Vec<usize> = self
+            .active_leases
+            .iter()
+            .filter(|(_, lease)| lease.is_expired())
+            .map(|(&piece_index, _)| piece_index)
+            .collect();
+        for piece_index in expired {
+            // These leases were just enumerated from `active_leases` under this
+            // lock, so `release_piece` cannot return `LeaseNotFound` here.
+            let _ = self.release_piece(piece_index, CompletionResult::Expired);
+        }
     }
 
     fn pop_piece(&mut self, peer_key: &RecordKey) -> Result<usize> {

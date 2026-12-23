@@ -3282,6 +3282,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "stigmerge-e2e"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "stigmerge_fileindex"
 version = "0.6.0"
 dependencies = [

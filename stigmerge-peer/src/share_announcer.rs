@@ -15,12 +15,13 @@ use veilnet::{
 };
 
 use crate::{
+    classify,
     content_addressable::ContentAddressable,
     proto::{Encoder, HaveMapRef, Header, PeerMapRef},
     record::{StableHaveMap, StablePeersRecord, StableShareRecord},
     retry::Retry,
     types::LocalShareInfo,
-    CancelError, Result,
+    CancelError, Failure, Result,
 };
 
 pub struct ShareAnnouncer<C: Connection> {
@@ -28,26 +29,60 @@ pub struct ShareAnnouncer<C: Connection> {
     retry: Retry,
     conn: C,
     share_announce: Arc<Mutex<ShareAnnounce>>,
-    route_change_rx: flume::Receiver<Vec<RouteId>>,
+    route_change_rx: Arc<flume::Receiver<Vec<RouteId>>>,
+}
+
+/// Create the announcer's dead-routes update handler and its channel.
+/// `Share::start` registers the handler on the connection exactly once; the
+/// channel is shared across task restarts, so restarts never stack update
+/// handlers on the shared connection.
+pub fn dead_routes_update_handler(
+    cancel: CancellationToken,
+) -> (
+    Box<dyn UpdateHandler + Send + Sync>,
+    flume::Receiver<Vec<RouteId>>,
+) {
+    let (handler, rx) = DeadRoutesHandler::new(cancel);
+    (Box::new(handler), rx)
 }
 
 impl<C: Connection + Send + Sync + 'static> ShareAnnouncer<C> {
+    /// Construct the announcer. The dead-routes update handler is created by
+    /// [`dead_routes_update_handler`] and registered on the connection once
+    /// by `Share::start`; restarting the announcer task reuses the same
+    /// channel, so restarts never stack update handlers.
     pub async fn new(
         cancel: CancellationToken,
         retry: Retry,
         mut conn: C,
         index: Index,
+        dead_routes_rx: Arc<flume::Receiver<Vec<RouteId>>>,
     ) -> Result<Self> {
         let cancel = cancel.child_token();
-        let (dead_routes_handler, route_change_rx) = DeadRoutesHandler::new(cancel.clone());
-        conn.add_update_handler(Box::new(dead_routes_handler));
-        let share_announce = Arc::new(Mutex::new(ShareAnnounce::new(&mut conn, index).await?));
+        // Bound construction with the retry backoff: a transient DHT or table
+        // error must not end startup, and the attempt is cancel-aware, so a
+        // stuck await cannot hang the task. A Permanent error, or an exhausted
+        // backoff window, propagates to the caller.
+        let mut constructed: Option<ShareAnnounce> = None;
+        let cancel_for_retry = cancel.clone();
+        let retry_for_construction = retry.clone();
+        backoff_retry!(cancel_for_retry, retry_for_construction, {
+            let announce = ShareAnnounce::new(&mut conn, index.clone())
+                .await
+                .map_err(|err| match classify(&err) {
+                    Failure::Permanent => backoff::Error::Permanent(err),
+                    Failure::Transient | Failure::Cancelled => err.into(),
+                })?;
+            constructed = Some(announce);
+        })?;
+        let share_announce =
+            constructed.expect("a successful retry implies construction succeeded");
         Ok(Self {
             cancel,
             retry,
             conn,
-            share_announce,
-            route_change_rx,
+            share_announce: Arc::new(Mutex::new(share_announce)),
+            route_change_rx: dead_routes_rx,
         })
     }
 
@@ -228,11 +263,27 @@ impl DeadRoutesHandler {
 
 impl UpdateHandler for DeadRoutesHandler {
     fn route_change(&self, change: &VeilidRouteChange) {
-        if !change.dead_routes.is_empty() {
-            if let Err(err) = self.dead_routes_tx.send(change.dead_routes.to_owned()) {
-                warn!(?err, "failed to send route change");
-                self.cancel.cancel();
-            }
+        if change.dead_routes.is_empty() {
+            return;
+        }
+        // A consumer that is already gone is not a dead task to diagnose: a
+        // failed startup drops the channel's last receiver before the
+        // announcer task is ever spawned, and the app is exiting, so warning
+        // on every later route change would bury the startup error. Stay
+        // quiet when no receiver is left.
+        if self.dead_routes_tx.is_disconnected() {
+            debug!(
+                dead_routes = ?change.dead_routes,
+                "route change dropped: consumer already gone"
+            );
+            return;
+        }
+        // A SendError means the consumer task died while the app was running;
+        // cancelling here would turn one dead task into an app-wide shutdown,
+        // so the handler logs the dead consumer and leaves the supervision
+        // response to the supervisor.
+        if let Err(err) = self.dead_routes_tx.send(change.dead_routes.to_owned()) {
+            warn!(?err, "route change consumer task is dead");
         }
     }
     fn shutdown(&self) {
@@ -247,15 +298,20 @@ mod tests {
 
     use stigmerge_fileindex::{FileSpec, Indexer, PayloadPiece};
     use tempfile::TempDir;
-    use veilid_core::{BareRouteId, RecordKey, RouteBlob, RouteId, CRYPTO_KIND_VLD0};
+    use tokio_util::sync::CancellationToken;
+    use veilid_core::{
+        BareRouteId, RecordKey, RouteBlob, RouteId, VeilidAPIError, CRYPTO_KIND_VLD0,
+    };
     use veilnet::connection::testing::{
         create_test_api, StubAPI, StubConnection, StubRoutingContext,
     };
 
     use crate::{
+        content_addressable::ContentAddressable,
         proto::{Decoder, Header},
-        share_announcer::ShareAnnounce,
+        share_announcer::{dead_routes_update_handler, ShareAnnounce, ShareAnnouncer},
         tests::temp_file,
+        Retry,
     };
 
     #[tokio::test]
@@ -419,5 +475,75 @@ mod tests {
             updated_header.route_data(),
             b"updated route data".as_slice()
         );
+    }
+
+    /// A transient route-creation error must not end construction: the retry
+    /// backoff re-invokes `ShareAnnounce::new`, and the second attempt
+    /// succeeds. A Permanent error would propagate instead; this pins the
+    /// transient-retry path that keeps a transient DHT error from ending
+    /// startup.
+    #[tokio::test]
+    async fn test_announce_construction_retries_transient_error() {
+        // Create a test file and index
+        let tf = temp_file(0xa5u8, 65536);
+        let indexer = Indexer::from_file(std::env::temp_dir().join(tf.path()).as_path())
+            .await
+            .expect("indexer");
+        let mut index = indexer.index().await.expect("index");
+        let want_digest = index.digest().expect("index digest");
+
+        // Create a connection with mock behavior
+        let temp_dir = TempDir::new().unwrap();
+        let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+        let mut api = StubAPI::new(veilid_api);
+        // The first route creation fails transiently; the retry must re-invoke
+        // construction and succeed on the second attempt.
+        let route_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let route_calls = route_calls.clone();
+            api.new_custom_private_route = Arc::new(tokio::sync::Mutex::new(move |_, _, _| {
+                let call = route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call == 0 {
+                    Err(VeilidAPIError::TryAgain {
+                        message: "injected transient failure".into(),
+                    })
+                } else {
+                    Ok(RouteBlob {
+                        route_id: RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0xa5u8; 32])),
+                        blob: b"route data".to_vec(),
+                    })
+                }
+            }));
+        }
+
+        let mut routing_context = StubRoutingContext::new(api);
+        routing_context.set_dht_value = Arc::new(tokio::sync::Mutex::new(
+            |_key: RecordKey, _subkey, _data, _options| Ok(None),
+        ));
+        routing_context.get_dht_value = Arc::new(tokio::sync::Mutex::new(
+            |_key: RecordKey, _subkey, _force_refresh| Ok(None),
+        ));
+
+        let mut conn = StubConnection::new(routing_context);
+        conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+        let cancel = CancellationToken::new();
+        let (_handler, dead_routes_rx) = dead_routes_update_handler(cancel.clone());
+        let announcer = ShareAnnouncer::new(
+            cancel,
+            Retry::default(),
+            conn,
+            index,
+            Arc::new(dead_routes_rx),
+        )
+        .await
+        .expect("a transient route error must be retried, not propagate");
+        assert_eq!(
+            route_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "construction must retry the failed route creation exactly once"
+        );
+        let share_info = announcer.share_info().await;
+        assert_eq!(share_info.want_index_digest, want_digest);
     }
 }

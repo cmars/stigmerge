@@ -12,7 +12,7 @@ use tracing::info;
 use veilid_core::RecordKey;
 
 use stigmerge_peer::block_fetcher::BlockFetcher;
-use stigmerge_peer::share_resolver::ShareResolver;
+use stigmerge_peer::share_resolver::{dead_routes_update_handler, ShareResolver};
 use stigmerge_peer::types::FileBlockFetch;
 use stigmerge_peer::Error;
 use stigmerge_peer::Retry;
@@ -76,16 +76,12 @@ async fn main() -> std::result::Result<(), Error> {
     let mut tasks = JoinSet::new();
 
     // Set up share resolver
-    let (share_resolver, resolver_task) = ShareResolver::new_task(
-        cancel.clone(),
-        retry.clone(),
-        conn.clone(),
-        &output_path.clone(),
-    );
-    tasks.spawn(async move {
-        resolver_task.await??;
-        Ok(())
-    });
+    let (dead_routes_handler, dead_routes_rx) = dead_routes_update_handler(cancel.child_token());
+    veilnet::Connection::add_update_handler(&conn, dead_routes_handler);
+    let share_resolver = ShareResolver::new_task(conn.clone(), &output_path.clone(), [0u8; 32]);
+    let resolver_task =
+        share_resolver.task_future(cancel.clone(), retry.clone(), Arc::new(dead_routes_rx));
+    tasks.spawn(resolver_task);
 
     // Parse share key
     let key: RecordKey = share_key.parse()?;

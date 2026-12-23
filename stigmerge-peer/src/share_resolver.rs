@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use tokio::{select, spawn, sync::Mutex, task::JoinHandle};
+use tokio::{select, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{instrument, trace, warn};
 use veilid_core::{RecordKey, RouteId, ValueSubkeyRangeSet, VeilidRouteChange};
@@ -15,7 +15,7 @@ use veilnet::{
 
 use crate::{
     content_addressable::ContentAddressable,
-    error::CancelError,
+    error::{CancelError, IndexDigestMismatch},
     record::{StableHaveMap, StableShareRecord},
     types::RemoteShareInfo,
     Error, Result, Retry,
@@ -29,35 +29,72 @@ pub struct ShareResolver<C: Connection> {
 struct TaskArgs<C: Connection> {
     cancel: CancellationToken,
     retry: Retry,
-    dead_routes_rx: flume::Receiver<Vec<RouteId>>,
+    dead_routes_rx: Arc<flume::Receiver<Vec<RouteId>>>,
     inner: Arc<Mutex<ShareResolverInner<C>>>,
 }
 
+/// Create the resolver's dead-routes update handler and its channel.
+/// `Share::start` registers the handler on the connection exactly once; the
+/// channel is shared across task restarts, so restarts never stack update
+/// handlers on the shared connection.
+pub fn dead_routes_update_handler(
+    cancel: CancellationToken,
+) -> (
+    Box<dyn UpdateHandler + Send + Sync>,
+    flume::Receiver<Vec<RouteId>>,
+) {
+    let (handler, rx) = DeadRoutesHandler::new(cancel);
+    (Box::new(handler), rx)
+}
+
 impl<C: Connection + Send + Sync + 'static> ShareResolver<C> {
-    pub fn new_task(
+    /// Construct the resolver. The dead-routes update handler is created by
+    /// [`dead_routes_update_handler`] and registered on the connection once
+    /// by `Share::start`; restarting the resolver task reuses the same
+    /// channel, so restarts never stack update handlers.
+    ///
+    /// `want_index_digest` is the index digest of the content this node wants:
+    /// resolving a share whose index digest differs aborts before its have map
+    /// is read or watched. `[0u8; 32]` means no wanted digest: accept any share.
+    pub fn new_task(conn: C, root: &Path, want_index_digest: [u8; 32]) -> Self {
+        let inner = Arc::new(Mutex::new(ShareResolverInner::new(
+            conn,
+            root,
+            want_index_digest,
+        )));
+        Self { inner }
+    }
+
+    /// Produce the resolver's supervision-loop future for a supervisor factory
+    /// closure. Re-invoking restarts the task with fresh backoff state; the
+    /// resolver state (shared with the gossip and fetch tasks) and the
+    /// dead-routes channel survive restarts.
+    pub fn task_future(
+        &self,
         cancel: CancellationToken,
         retry: Retry,
-        conn: C,
-        root: &Path,
-    ) -> (Self, JoinHandle<Result<()>>) {
-        let (dead_routes_handler, dead_routes_rx) = DeadRoutesHandler::new(cancel.child_token());
-        conn.add_update_handler(Box::new(dead_routes_handler));
-        let inner = Arc::new(Mutex::new(ShareResolverInner::new(conn, root)));
-
-        let task = spawn(Self::run(TaskArgs {
-            cancel: cancel.child_token(),
-            retry,
-            dead_routes_rx,
-            inner: inner.clone(),
-        }));
-
-        (Self { inner }, task)
+        dead_routes_rx: Arc<flume::Receiver<Vec<RouteId>>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            Self::run(TaskArgs {
+                cancel,
+                retry,
+                dead_routes_rx,
+                inner,
+            })
+            .await
+        })
     }
 
     pub async fn subscribe(&self, handler: Box<dyn ShareHandler + Send + Sync>) {
         self.inner.lock().await.add_share_handler(handler).await
     }
 
+    /// Resolve a remote share and watch it. A share whose index digest differs
+    /// from the resolver's wanted digest aborts with an index-digest-mismatch
+    /// error (detected with [`index_digest_mismatch`](crate::index_digest_mismatch))
+    /// before its have map is read or watched.
     #[instrument(skip(self), err)]
     pub async fn add_share(&self, key: &RecordKey) -> Result<RemoteShareInfo> {
         let share_info = self.inner.lock().await.resolve_and_watch(key).await?;
@@ -109,15 +146,19 @@ impl<C: Connection + Send + Sync + 'static> ShareResolver<C> {
 struct ShareResolverInner<C: Connection> {
     conn: C,
     root: PathBuf,
+    /// The index digest of the content this node wants; `[0u8; 32]` accepts any
+    /// share.
+    want_index_digest: [u8; 32],
     remote_shares: HashMap<RouteId, RemoteShareInfo>,
     handlers: HandlerChain,
 }
 
 impl<C: Connection + Send + Sync + 'static> ShareResolverInner<C> {
-    fn new(conn: C, root: &Path) -> Self {
+    fn new(conn: C, root: &Path, want_index_digest: [u8; 32]) -> Self {
         Self {
             conn,
             root: root.to_path_buf(),
+            want_index_digest,
             remote_shares: HashMap::new(),
             handlers: HandlerChain::default(),
         }
@@ -144,6 +185,18 @@ impl<C: Connection + Send + Sync + 'static> ShareResolverInner<C> {
                 .await?;
         let index_digest = index.digest()?;
         trace!(?key, index_digest = hex::encode(index_digest), "read index");
+
+        // The index digest only exists once the share resolves, so this is the
+        // earliest point the gate can run: abort before reading the have map or
+        // watching the share, so a share offering different content is never
+        // recorded, watched, or notified.
+        let want = self.want_index_digest;
+        if want != [0u8; 32] && want != index_digest {
+            return Err(Error::new(IndexDigestMismatch {
+                want,
+                got: index_digest,
+            }));
+        }
 
         let have_map = match header.have_map() {
             Some(have_map_ref) => {
@@ -320,12 +373,15 @@ impl DeadRoutesHandler {
 impl UpdateHandler for DeadRoutesHandler {
     fn route_change(&self, change: &VeilidRouteChange) {
         if !change.dead_remote_routes.is_empty() {
+            // A SendError means the consumer task is already dead; cancelling
+            // here would turn one dead task into an app-wide shutdown, so the
+            // handler logs the dead consumer and leaves the supervision
+            // response to the supervisor.
             if let Err(err) = self
                 .dead_routes_tx
                 .send(change.dead_remote_routes.to_owned())
             {
-                warn!(?err, "failed to send route change");
-                self.cancel.cancel();
+                warn!(?err, "route change consumer task is dead");
             }
         }
     }
@@ -351,9 +407,10 @@ mod tests {
     };
 
     use crate::{
+        content_addressable::ContentAddressable,
         proto::{Encoder, HaveMapRef, Header, PeerMapRef},
         retry::Retry,
-        share_resolver::ShareResolver,
+        share_resolver::{dead_routes_update_handler, ShareResolver},
         tests::temp_file,
     };
 
@@ -412,7 +469,7 @@ mod tests {
         let indexer = Indexer::from_file(std::env::temp_dir().join(tf.path()).as_path())
             .await
             .expect("indexer");
-        let index = indexer.index().await.expect("index");
+        let mut index = indexer.index().await.expect("index");
         // Create a connection with mock behavior
         let temp_dir = TempDir::new().unwrap();
         let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
@@ -463,8 +520,12 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let retry = Retry::default();
-        let (resolver, resolver_task) =
-            ShareResolver::new_task(cancel.clone(), retry, conn, index.root());
+        let (dead_routes_handler, dead_routes_rx) =
+            dead_routes_update_handler(cancel.child_token());
+        veilnet::Connection::add_update_handler(&conn, dead_routes_handler);
+        let index_digest = index.digest().expect("index digest");
+        let resolver = ShareResolver::new_task(conn, index.root(), index_digest);
+        let resolver_task = resolver.task_future(cancel.clone(), retry, Arc::new(dead_routes_rx));
 
         // Test adding a share - this should resolve to index
         let share_info = resolver.add_share(&fake_key).await.expect("add share");
@@ -508,7 +569,7 @@ mod tests {
         cancel.cancel();
 
         // Service run terminates
-        resolver_task.await.unwrap().unwrap_err();
+        resolver_task.await.unwrap_err();
     }
 
     #[tokio::test]
@@ -517,7 +578,7 @@ mod tests {
         let indexer = Indexer::from_file(std::env::temp_dir().join(tf.path()).as_path())
             .await
             .expect("indexer");
-        let index = indexer.index().await.expect("index");
+        let mut index = indexer.index().await.expect("index");
 
         let fake_peer_map_key =
             RecordKey::from_str("VLD0:hIfQGdXUq-oO5wwzODJukR7zOGwpNznKYaFoh6uTp2A").expect("key");
@@ -561,8 +622,12 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let retry = Retry::default();
-        let (resolver, resolver_task) =
-            ShareResolver::new_task(cancel.clone(), retry, conn, index.root());
+        let (dead_routes_handler, dead_routes_rx) =
+            dead_routes_update_handler(cancel.child_token());
+        veilnet::Connection::add_update_handler(&conn, dead_routes_handler);
+        let index_digest = index.digest().expect("index digest");
+        let resolver = ShareResolver::new_task(conn, index.root(), index_digest);
+        let resolver_task = resolver.task_future(cancel.clone(), retry, Arc::new(dead_routes_rx));
 
         // Test adding a share - this should resolve to header with peer_map and have_map
         let share_info = resolver.add_share(&fake_key).await.expect("add share");
@@ -605,6 +670,6 @@ mod tests {
         cancel.cancel();
 
         // Service run terminates with either cancelled or receive error
-        resolver_task.await.unwrap().unwrap_err();
+        resolver_task.await.unwrap_err();
     }
 }

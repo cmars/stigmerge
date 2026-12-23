@@ -514,7 +514,9 @@ impl StablePeersRecord {
 pub struct StableHaveMap {
     record: StablePublicRecord,
     piece_map: PieceMap,
-    dirty: bool,
+    /// The map last written to the record. `sync` skips a write that would
+    /// leave the published map unchanged.
+    published: PieceMap,
     subkeys: u16,
 }
 
@@ -535,9 +537,34 @@ impl StableHaveMap {
             )
             .await?,
             piece_map: PieceMap::new(),
+            published: PieceMap::new(),
             subkeys,
-            dirty: false,
         })
+    }
+
+    /// Load the piece map already published on the record, if any. A restarted
+    /// seeder opens the same record and must resume from the published map:
+    /// starting empty would drop pieces fetchers already rely on, and the next
+    /// sync would have nothing to republish.
+    #[instrument(skip(conn), ret(level = Level::TRACE), err)]
+    pub async fn load_existing<C: Connection + Send + Sync + 'static>(
+        &mut self,
+        conn: &mut C,
+    ) -> Result<()> {
+        // Handle the case where we have 0 subkeys, mirroring read_remote.
+        if self.subkeys == 0 {
+            return Ok(());
+        }
+        let range_end = self.subkeys - 1;
+        let piece_map_bytes = self
+            .record
+            .read(conn, ValueSubkeyRangeSet::single_range(0, range_end.into()))
+            .await?;
+        if !piece_map_bytes.is_empty() {
+            self.piece_map = PieceMap::from(piece_map_bytes.as_slice());
+        }
+        self.published = self.piece_map.clone();
+        Ok(())
     }
 
     #[instrument(skip(conn, index), ret(level = Level::TRACE), err)]
@@ -589,7 +616,6 @@ impl StableHaveMap {
             self.piece_map.clear(piece_index);
         }
 
-        self.dirty = true;
         Ok(())
     }
 
@@ -598,7 +624,10 @@ impl StableHaveMap {
         &mut self,
         conn: &mut C,
     ) -> Result<()> {
-        if !self.dirty {
+        // The periodic sync runs on every tick regardless of local changes, so
+        // skip the write when the published map already matches: an idle seeder
+        // must not storm the DHT with identical writes.
+        if self.piece_map.as_ref() == self.published.as_ref() {
             return Ok(());
         }
         let piece_map_len = self.piece_map.as_ref().len();
@@ -617,6 +646,8 @@ impl StableHaveMap {
                 ),
                 self.piece_map.as_ref(),
             )
-            .await
+            .await?;
+        self.published = self.piece_map.clone();
+        Ok(())
     }
 }
