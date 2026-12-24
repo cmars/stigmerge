@@ -10,6 +10,8 @@
     };
 
     crane.url = "github:ipetkov/crane";
+
+    flake-utils.url = "github:numtide/flake-utils";
   };
 
   outputs = { self, nixpkgs, flake-utils, rust-overlay, crane }:
@@ -19,8 +21,8 @@
         pkgs = import nixpkgs {
           inherit system overlays;
         };
-        craneLib = crane.mkLib pkgs;
-        arch = flake-utils.lib.system.system;
+        # crane builds with the pinned toolchain, not nixpkgs' default rustc.
+        craneLib = (crane.mkLib pkgs).overrideToolchain (p: p.rust-bin.stable."1.95.0".default);
 
       in {
 
@@ -51,8 +53,6 @@
           src = ./.;
 
           buildInputs = with pkgs; [
-            cargo
-            rust-bin.stable."1.86.0".default
             capnproto
             protobuf
             pkg-config
