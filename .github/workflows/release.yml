@@ -39,6 +39,17 @@ jobs:
           fetch-depth: 0
       # Rustup-based toolchain install, robust on both runner families.
       - uses: dtolnay/rust-toolchain@stable
+      # The cargo-dist installer shells out to unzip on Windows, and the
+      # windows-2025-vs2026 runner images dropped it. Install it from
+      # Chocolatey when missing; a no-op once the image restores unzip.
+      - name: Ensure unzip is available on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\ProgramData\chocolatey\bin'
+          }
       # cargo-dist pinned to the cargo-dist-version in dist-workspace.toml.
       - name: Install cargo-dist 0.28.0
         shell: bash
