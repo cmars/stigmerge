@@ -6,8 +6,10 @@
 
 set -euo pipefail
 
-# Published crates, matching plan.sh; stigmerge-e2e is excluded (publish = false).
-crates=(stigmerge stigmerge_peer stigmerge_fileindex)
+# Published in dependency order. cargo publish resolves each workspace dep
+# against crates.io (the path is stripped), so a dependent must come after the
+# crates it needs. stigmerge-e2e is excluded (publish = false).
+crates=(stigmerge_fileindex stigmerge_peer stigmerge)
 
 usage() {
   echo "usage: $(basename "$0") [--dry-run] <version>" >&2
