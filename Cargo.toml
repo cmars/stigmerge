@@ -14,12 +14,12 @@ edition = "2021"
 homepage = "https://github.com/cmars/stigmerge"
 license = "MPL-2.0"
 repository = "https://github.com/cmars/stigmerge"
-version = "0.5.10"
+version = "0.6.4"
 rust-version = "1.95"
 
 [workspace.metadata.release]
 shared-version = true
-tag-name = "v{{version}}"
+tag-name = "{crate}-v{{version}}"
 
 [workspace.dependencies]
 # Core dependencies

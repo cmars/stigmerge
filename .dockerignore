@@ -7,7 +7,6 @@
 /stigmerge-peer/stress-obs/
 /flake.*
 /CHANGELOG.md
-/release-plz.toml
 /cliff.toml
 Dockerfile
 /renovate.json

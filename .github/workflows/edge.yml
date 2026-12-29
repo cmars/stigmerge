@@ -1,0 +1,35 @@
+# Publish the edge Docker image on every push to main.
+# Release tags are published by release/adapters/docker.sh; this workflow is
+# deliberately separate from the release scripts (design decision 9).
+
+name: Publish edge Docker image
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  push_edge:
+    name: Push edge image to Docker Hub
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push edge image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: stigmerge/stigmerge:edge
