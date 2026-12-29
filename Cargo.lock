@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "stigmerge_fileindex"
-version = "0.6.0"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "flume 0.11.1",
@@ -3308,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "stigmerge_peer"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "backoff",
