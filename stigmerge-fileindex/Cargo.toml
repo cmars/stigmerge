@@ -5,7 +5,7 @@ edition.workspace = true
 homepage.workspace = true
 license.workspace = true
 repository.workspace = true
-version = "0.6.4"
+version = "0.6.5"
 description = "stigmerge file indexing"
 documentation = "https://docs.rs/stigmerge_fileindex"
 

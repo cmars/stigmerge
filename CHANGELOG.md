@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [stigmerge-v0.6.5] - 2026-12-29
+
+### 🧹 Fixes
+
+- Drop the sha2 asm feature that breaks the Windows build
+
 ## [stigmerge-v0.6.4] - 2026-12-29
 
 ### Fixes
