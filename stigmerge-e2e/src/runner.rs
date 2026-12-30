@@ -6,7 +6,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{bail, Context, Result};
@@ -14,6 +14,7 @@ use tokio::{process::Command, time::sleep};
 
 use crate::{
     classify::{classify, ClassificationInput, Outcome, ProcessState},
+    cpu,
     observe::{self, ProgressTracker},
     provenance::{self, Provenance},
     record::{Evidence, Record, Subject},
@@ -45,8 +46,8 @@ impl Scenario {
 /// budget of 1+2+...+max seconds (325s at the default of 25).
 pub const DEFAULT_MAX_POLL_DELAY: u64 = 25;
 
-/// The size of the e2e test file: 2 MiB + 1 byte.
-const TEST_FILE_LEN: usize = 2_097_153;
+/// The default size of the e2e test file: 2 MiB + 1 byte.
+pub const DEFAULT_TEST_FILE_LEN: usize = 2_097_153;
 
 /// The runner's configuration for one batch of runs.
 #[derive(Debug, Clone)]
@@ -63,6 +64,8 @@ pub struct Config {
     pub runs: usize,
     /// The largest poll delay in seconds; delays ramp 1..=this value.
     pub max_poll_delay: u64,
+    /// The length of the e2e test file in bytes.
+    pub file_len: usize,
     /// Where records are appended; `None` writes them to stdout.
     pub records: Option<PathBuf>,
 }
@@ -279,6 +282,15 @@ impl ProcessWatch {
         self.exited
     }
 
+    /// Cumulative CPU seconds the process has used, read from
+    /// /proc/<pid>/stat. Call this before kill_wait: reaping the child
+    /// removes its proc entry and the pid from the child handle. `None`
+    /// when the child is already reaped or the stat file cannot be read.
+    fn cpu_seconds(&self) -> Option<f64> {
+        let pid = self.child.id()?;
+        cpu::process_cpu_seconds(pid).ok()
+    }
+
     /// Kill the process if it is still alive, then reap it.
     async fn kill_wait(&mut self) {
         if !self.exited {
@@ -366,12 +378,12 @@ fn spawn_stigmerge(
     Ok(ProcessWatch::new(child))
 }
 
-/// Write the e2e test file: 2 MiB + 1 byte of random data.
-fn write_test_file(path: &Path) -> Result<()> {
+/// Write the e2e test file: `len` bytes of random data.
+fn write_test_file(path: &Path, len: usize) -> Result<()> {
     use std::io::Read;
     let mut urandom =
         std::fs::File::open("/dev/urandom").context("open /dev/urandom for the test file")?;
-    let mut buf = vec![0u8; TEST_FILE_LEN];
+    let mut buf = vec![0u8; len];
     urandom
         .read_exact(&mut buf)
         .context("read the test file from /dev/urandom")?;
@@ -406,6 +418,15 @@ async fn wait_for_seed_key(
 
 /// Poll for the fetched file's digest on an increasing-delay schedule. Returns
 /// whether the digest matched the expected digest.
+///
+/// The file hashes only when its mtime is unchanged across two consecutive
+/// polls: the writer has been quiescent for at least the poll interval. The
+/// block fetcher writes blocks with seek plus write_all, so a high-offset
+/// block can extend the file to its final length while lower blocks are
+/// still in flight, and later in-place writes do not change the size; a
+/// size-stable trigger would hash prematurely. The trigger re-evaluates
+/// every tick: a digest mismatch does not disable it, so if writes resume,
+/// the next quiescent tick hashes again.
 async fn wait_for_digest(
     fetch_dir: &Path,
     expected_digest: &str,
@@ -414,18 +435,36 @@ async fn wait_for_digest(
     max_poll_delay: u64,
 ) -> Result<bool> {
     let fetched = fetch_dir.join("testfile");
+    // The mtime sampled at the previous poll. The digest hashes when the
+    // current sample equals it; a mismatch clears the baseline, so the
+    // trigger re-fires only after a fresh quiescent window.
+    let mut last_mtime: Option<SystemTime> = None;
     for delay in 1..=max_poll_delay {
         fetcher.poll()?;
         tracker.sample();
-        if let Some(digest) = provenance::sha256_file_opt(&fetched)? {
-            if digest == expected_digest {
-                return Ok(true);
-            }
-        }
         // A dead fetcher cannot converge: stop waiting instead of burning the
-        // rest of the budget.
+        // rest of the budget. One final unconditional hash first: the fetcher
+        // could have completed the file just before it exited.
         if fetcher.exited() {
+            if let Some(digest) = provenance::sha256_file_opt(&fetched)? {
+                if digest == expected_digest {
+                    return Ok(true);
+                }
+            }
             return Ok(false);
+        }
+        let mtime = std::fs::metadata(&fetched)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if mtime.is_some() && mtime == last_mtime {
+            if let Some(digest) = provenance::sha256_file_opt(&fetched)? {
+                if digest == expected_digest {
+                    return Ok(true);
+                }
+            }
+            last_mtime = None;
+        } else {
+            last_mtime = mtime;
         }
         sleep(Duration::from_secs(delay)).await;
     }
@@ -444,6 +483,8 @@ struct RunFacts<'a> {
     fetch_digest: Option<String>,
     fetcher_alive: bool,
     seeder_alive: bool,
+    seeder_cpu: Option<f64>,
+    fetcher_cpu: Option<f64>,
     subject_log: &'a Path,
 }
 
@@ -464,6 +505,8 @@ impl RunFacts<'_> {
                 seeder_alive_at_exit: self.seeder_alive,
                 subject: self.subject,
                 last_log_line: observe::last_log_line(self.subject_log),
+                seeder_cpu_seconds: self.seeder_cpu,
+                fetcher_cpu_seconds: self.fetcher_cpu,
             },
         }
     }
@@ -495,7 +538,7 @@ async fn seed_fetch_run_body(
     let seed_dir = tempfile::TempDir::new().context("create seed temp dir")?;
     let fetch_dir = tempfile::TempDir::new().context("create fetch temp dir")?;
     let testfile = seed_dir.path().join("testfile");
-    write_test_file(&testfile)?;
+    write_test_file(&testfile, config.file_len)?;
     let expected_digest = provenance::sha256_file(&testfile)?;
 
     let seed_state_dir = seed_dir.path().join("state");
@@ -528,6 +571,7 @@ async fn seed_fetch_run_body(
                 .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
         });
         let seeder_alive = !pool.watch(seeder_idx).exited();
+        let seeder_cpu = pool.watch(seeder_idx).cpu_seconds();
         pool.watch(seeder_idx).kill_wait().await;
         return Ok(RunFacts {
             config,
@@ -540,6 +584,8 @@ async fn seed_fetch_run_body(
             fetch_digest: None,
             fetcher_alive: false,
             seeder_alive,
+            seeder_cpu,
+            fetcher_cpu: None,
             subject_log: &seed_log,
         }
         .record());
@@ -578,6 +624,9 @@ async fn seed_fetch_run_body(
     // exit" evidence; capture it before killing.
     let fetcher_alive = !pool.watch(fetcher_idx).exited();
     let seeder_alive = !pool.watch(seeder_idx).exited();
+    // Sample CPU before the kills: reaping a child removes its proc entry.
+    let seeder_cpu = pool.watch(seeder_idx).cpu_seconds();
+    let fetcher_cpu = pool.watch(fetcher_idx).cpu_seconds();
 
     // Kill the backgrounded processes on exit so a live fetch-mode process
     // never outlives its run.
@@ -596,6 +645,8 @@ async fn seed_fetch_run_body(
         fetch_digest,
         fetcher_alive,
         seeder_alive,
+        seeder_cpu,
+        fetcher_cpu,
         subject_log: &fetch_log,
     }
     .record())
@@ -637,7 +688,7 @@ async fn upgrade_run_body(
     let seed_dir = tempfile::TempDir::new().context("create seed temp dir")?;
     let fetch_dir = tempfile::TempDir::new().context("create fetch temp dir")?;
     let testfile = seed_dir.path().join("testfile");
-    write_test_file(&testfile)?;
+    write_test_file(&testfile, config.file_len)?;
     let expected_digest = provenance::sha256_file(&testfile)?;
 
     let seed_state_dir = seed_dir.path().join("state");
@@ -669,6 +720,7 @@ async fn upgrade_run_body(
                 .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
         });
         let seeder_alive = !pool.watch(old_seeder_idx).exited();
+        let seeder_cpu = pool.watch(old_seeder_idx).cpu_seconds();
         pool.watch(old_seeder_idx).kill_wait().await;
         return Ok(RunFacts {
             config,
@@ -681,6 +733,8 @@ async fn upgrade_run_body(
             fetch_digest: None,
             fetcher_alive: false,
             seeder_alive,
+            seeder_cpu,
+            fetcher_cpu: None,
             subject_log: &old_seed_log,
         }
         .record());
@@ -688,7 +742,12 @@ async fn upgrade_run_body(
 
     // The old seeder wrote the state directory this run then opens in place:
     // table store migration and node identity load happen in the fetcher
-    // binary. Kill the old seeder so the fetch has exactly one seeder.
+    // binary. Kill the old seeder so the fetch has exactly one seeder. The
+    // record's seeder evidence describes the old seeder (its provenance and
+    // the seeder_alive_at_exit field), so sample its CPU before the kill and
+    // attribute it to seeder_cpu_seconds; the new seeder's CPU is not
+    // attributed.
+    let seeder_cpu = pool.watch(old_seeder_idx).cpu_seconds();
     pool.watch(old_seeder_idx).kill_wait().await;
 
     // The fetcher binary re-seeds in place (it stays resident so the fetch
@@ -733,6 +792,8 @@ async fn upgrade_run_body(
     // The old seeder is dead by design (killed above), so the seeder liveness
     // evidence is false; the fetcher's liveness is captured before the kill.
     let fetcher_alive = !pool.watch(fetcher_idx).exited();
+    // Sample CPU before the kills: reaping a child removes its proc entry.
+    let fetcher_cpu = pool.watch(fetcher_idx).cpu_seconds();
 
     pool.watch(new_seeder_idx).kill_wait().await;
     pool.watch(fetcher_idx).kill_wait().await;
@@ -749,6 +810,8 @@ async fn upgrade_run_body(
         fetch_digest,
         fetcher_alive,
         seeder_alive: false,
+        seeder_cpu,
+        fetcher_cpu,
         subject_log: &fetch_log,
     }
     .record())
@@ -847,6 +910,8 @@ mod tests {
                 seeder_alive_at_exit: false,
                 subject: Subject::Fetcher,
                 last_log_line: Some("last".to_owned()),
+                seeder_cpu_seconds: Some(0.5),
+                fetcher_cpu_seconds: Some(1.25),
             },
         }
     }

@@ -2,6 +2,7 @@
 //! classification and writes one record per run.
 
 mod classify;
+mod cpu;
 mod observe;
 mod provenance;
 mod record;
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 use clap::Parser;
 
-use crate::runner::{Config, Scenario, DEFAULT_MAX_POLL_DELAY};
+use crate::runner::{Config, Scenario, DEFAULT_MAX_POLL_DELAY, DEFAULT_TEST_FILE_LEN};
 
 #[derive(Parser)]
 #[command(
@@ -41,6 +42,15 @@ struct Args {
     /// How many runs to perform; one record per run.
     #[arg(long, default_value_t = 1)]
     runs: usize,
+
+    /// The largest poll delay in seconds; delays ramp 1..=this value, for
+    /// an overall budget of 1+2+...+this value (325s at the default of 25).
+    #[arg(long, default_value_t = DEFAULT_MAX_POLL_DELAY)]
+    max_poll_delay: u64,
+
+    /// The length of the e2e test file in bytes.
+    #[arg(long, default_value_t = DEFAULT_TEST_FILE_LEN)]
+    file_len: usize,
 
     /// Append one record per run to this file (default: stdout).
     #[arg(long)]
@@ -91,7 +101,8 @@ async fn run(args: Args) -> Result<runner::Summary> {
         fetcher_bin: args.fetcher_bin.unwrap_or_else(default_stigmerge_bin),
         old_ref: args.old_ref,
         runs: args.runs,
-        max_poll_delay: DEFAULT_MAX_POLL_DELAY,
+        max_poll_delay: args.max_poll_delay,
+        file_len: args.file_len,
         records: args.records,
     };
     runner::run(&config).await

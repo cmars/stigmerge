@@ -2,7 +2,7 @@
 //!
 //! Fields: scenario, run index, seeder binary provenance, fetcher binary
 //! provenance, outcome class, duration, and the evidence (digest match,
-//! process liveness at exit, last log line).
+//! process liveness at exit, last log line, per-process CPU seconds).
 
 use crate::classify::Outcome;
 use crate::provenance::Provenance;
@@ -42,6 +42,14 @@ pub struct Evidence {
     pub subject: Subject,
     /// The last log line of the subject process, when its log existed.
     pub last_log_line: Option<String>,
+    /// Cumulative CPU seconds the seeder process used, sampled from
+    /// /proc/<pid>/stat before the runner reaps it; `None` when the sample
+    /// is unavailable.
+    pub seeder_cpu_seconds: Option<f64>,
+    /// Cumulative CPU seconds the fetcher process used, sampled from
+    /// /proc/<pid>/stat before the runner reaps it; `None` when the sample
+    /// is unavailable.
+    pub fetcher_cpu_seconds: Option<f64>,
 }
 
 /// One record per run.
@@ -165,7 +173,18 @@ fn push_evidence(evidence: &Evidence, out: &mut String) {
         Some(line) => push_json_string(line, out),
         None => out.push_str("null"),
     }
+    push_key(out, &mut first, "seeder_cpu_seconds");
+    push_cpu_seconds(evidence.seeder_cpu_seconds, out);
+    push_key(out, &mut first, "fetcher_cpu_seconds");
+    push_cpu_seconds(evidence.fetcher_cpu_seconds, out);
     out.push('}');
+}
+
+fn push_cpu_seconds(value: Option<f64>, out: &mut String) {
+    match value {
+        Some(value) => out.push_str(&format!("{value}")),
+        None => out.push_str("null"),
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +214,8 @@ mod tests {
                 seeder_alive_at_exit: true,
                 subject: Subject::Fetcher,
                 last_log_line: None,
+                seeder_cpu_seconds: Some(1.5),
+                fetcher_cpu_seconds: None,
             },
         }
     }
@@ -219,6 +240,8 @@ mod tests {
         assert!(line.contains("\"seeder_alive_at_exit\":true"));
         assert!(line.contains("\"subject\":\"fetcher\""));
         assert!(line.contains("\"last_log_line\":null"));
+        assert!(line.contains("\"seeder_cpu_seconds\":1.5"));
+        assert!(line.contains("\"fetcher_cpu_seconds\":null"));
     }
 
     #[test]
