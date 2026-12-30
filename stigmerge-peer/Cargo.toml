@@ -35,7 +35,7 @@ veilnet = { workspace = true }
 refactor = []
 
 [target.'cfg(unix)'.dependencies]
-sha2 = { workspace = true }
+sha2 = { workspace = true, features = ["asm"] }
 
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10"
@@ -45,7 +45,7 @@ capnpc = { workspace = true }
 hex = { workspace = true }
 
 [target.'cfg(unix)'.build-dependencies]
-sha2 = { workspace = true }
+sha2 = { workspace = true, features = ["asm"] }
 
 [target.'cfg(windows)'.build-dependencies]
 sha2 = "0.10"
