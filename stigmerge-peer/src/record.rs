@@ -250,21 +250,33 @@ pub struct StableShareRecord {
 }
 
 impl StableShareRecord {
+    /// Number of subkeys the encoded index occupies, computed the same way
+    /// `Header::from_index` advertises it. The share record schema must cover
+    /// this count, or the fetcher's inclusive read range `1..=header.subkeys()`
+    /// exceeds the schema and veilid rejects the read with "subkey out of range".
+    fn index_subkeys(index_bytes_len: usize) -> u16 {
+        let subkeys = index_bytes_len / ValueData::MAX_LEN
+            + if !index_bytes_len.is_multiple_of(ValueData::MAX_LEN) {
+                1
+            } else {
+                0
+            };
+        TryInto::<u16>::try_into(subkeys).unwrap()
+    }
+
     #[instrument(skip_all, fields(table_name, db_key_id = hex::encode(index.payload().digest()), subkeys), ret(level = Level::TRACE))]
     pub async fn new_local<C: Connection + Send + Sync + 'static>(
         conn: &mut C,
         index: &Index,
+        index_bytes: &[u8],
     ) -> Result<Self> {
         let db_key_id = index.payload().digest();
-        let subkeys = PieceMap::subkeys(index.payload().pieces().len());
+        // Subkey 0 holds the header; the index subkeys follow, sized from the
+        // encoded index the header will advertise.
+        let subkeys = Self::index_subkeys(index_bytes.len()) + 1;
         Ok(Self {
-            record: StablePublicRecord::new_local(
-                conn,
-                "stigmerge_share_dht",
-                db_key_id,
-                subkeys + 1,
-            )
-            .await?,
+            record: StablePublicRecord::new_local(conn, "stigmerge_share_dht", db_key_id, subkeys)
+                .await?,
         })
     }
 
@@ -649,5 +661,82 @@ impl StableHaveMap {
             .await?;
         self.published = self.piece_map.clone();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::Arc};
+
+    use stigmerge_fileindex::{Index, PayloadPiece, PayloadSpec};
+    use tempfile::TempDir;
+    use veilid_core::{ValueData, ValueSubkeyRangeSet};
+    use veilnet::connection::testing::{
+        create_test_api, StubAPI, StubConnection, StubRoutingContext,
+    };
+
+    use crate::proto::{Encoder, Header};
+
+    use super::StableShareRecord;
+
+    /// The share record schema must allocate the header subkey plus every index
+    /// subkey the header advertises. Sizing the schema from the bit-packed piece
+    /// map under-allocated once the encoded index exceeded one ValueData::MAX_LEN
+    /// subkey, and the fetcher's inclusive read range 1..=header.subkeys() then
+    /// hit a subkey the schema did not allocate: veilid rejected the read with
+    /// "subkey out of range".
+    #[tokio::test]
+    async fn share_record_schema_covers_advertised_index_subkeys() {
+        // 1025 synthetic pieces: the encoded index exceeds one ValueData::MAX_LEN
+        // subkey while the bit-packed piece bitmap still fits in one.
+        let pieces: Vec<PayloadPiece> = (0..1025)
+            .map(|i| PayloadPiece::new([i as u8; 32], 1024 * 1024))
+            .collect();
+        let index = Index::new(
+            PathBuf::from(""),
+            PayloadSpec::new([0xa5; 32], 1025 * 1024 * 1024, pieces),
+            vec![],
+        );
+        let index_bytes = index.encode().expect("encode index");
+        assert!(
+            index_bytes.len() > ValueData::MAX_LEN,
+            "test index must span more than one subkey, got {} bytes",
+            index_bytes.len()
+        );
+        let header = Header::from_index(&index, index_bytes.as_slice(), &[]);
+        assert!(
+            header.subkeys() > 1,
+            "header must advertise more than one index subkey, got {}",
+            header.subkeys()
+        );
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let veilid_api = create_test_api(temp_dir.path()).await.expect("test api");
+        let mut routing_context = StubRoutingContext::new(StubAPI::new(veilid_api));
+        let mut conn = StubConnection::new(routing_context);
+        conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+        let share_record = StableShareRecord::new_local(&mut conn, &index, index_bytes.as_slice())
+            .await
+            .expect("share record");
+
+        let max_subkey = share_record.record.dht_rec.schema().max_subkey();
+        assert!(
+            max_subkey >= u32::from(header.subkeys()),
+            "schema max_subkey {} must cover the advertised index subkeys {}",
+            max_subkey,
+            header.subkeys()
+        );
+        // The fetcher reads the index with the inclusive range 1..=header.subkeys();
+        // every subkey in that range must exist in the schema.
+        let read_range = ValueSubkeyRangeSet::single_range(1, u32::from(header.subkeys()));
+        for subkey in read_range.iter() {
+            assert!(
+                subkey <= max_subkey,
+                "read subkey {} exceeds schema max_subkey {}",
+                subkey,
+                max_subkey
+            );
+        }
     }
 }

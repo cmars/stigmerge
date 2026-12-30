@@ -149,10 +149,15 @@ impl ShareAnnounce {
     ) -> Result<ShareAnnounce> {
         let index_digest = index.digest()?;
 
+        // Encode the index once: the share record schema must allocate the same
+        // index subkeys the header advertises, so both derive from these bytes.
+        let index_bytes = index.encode()?;
+
         // Establish and open peer & share records. These block on Veilid network attachment.
         let mut peers_record = StablePeersRecord::new_local(conn, &index).await?;
         let have_record = StableHaveMap::new_local(conn, &index).await?;
-        let mut share_record = StableShareRecord::new_local(conn, &index).await?;
+        let mut share_record =
+            StableShareRecord::new_local(conn, &index, index_bytes.as_slice()).await?;
 
         let (mut header, route_id) = {
             let routing_context = conn.routing_context();
@@ -164,7 +169,6 @@ impl ShareAnnounce {
                     Sequencing::PreferUnordered,
                 )
                 .await?;
-            let index_bytes = index.encode()?;
             (
                 Header::from_index(&index, index_bytes.as_slice(), route_blob.blob.as_slice()),
                 route_blob.route_id,
