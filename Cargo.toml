@@ -69,3 +69,12 @@ opt-level = "z"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# Measurement profile for perf runs. Keeps the symbol table and line info so perf resolves function names.
+[profile.measure]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+strip = false
+debug = 1
+split-debuginfo = "off"
