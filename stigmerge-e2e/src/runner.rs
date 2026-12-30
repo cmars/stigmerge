@@ -30,6 +30,10 @@ pub enum Scenario {
     /// upgrade path: the old version writes the state directory), then the
     /// `--fetcher-bin` binary takes over in place and fetches.
     Upgrade,
+    /// The seeder role runs alone for a fixed measurement window:
+    /// `--seeder-bin` seeds a file and stays resident for `--idle-secs`,
+    /// with no fetcher.
+    Idle,
 }
 
 impl Scenario {
@@ -38,6 +42,7 @@ impl Scenario {
         match self {
             Scenario::SeedFetch => "seed-fetch",
             Scenario::Upgrade => "upgrade",
+            Scenario::Idle => "idle",
         }
     }
 }
@@ -48,6 +53,9 @@ pub const DEFAULT_MAX_POLL_DELAY: u64 = 25;
 
 /// The default size of the e2e test file: 2 MiB + 1 byte.
 pub const DEFAULT_TEST_FILE_LEN: usize = 2_097_153;
+
+/// The default length of the idle scenario's measurement window: 300 seconds.
+pub const DEFAULT_IDLE_SECS: u64 = 300;
 
 /// The runner's configuration for one batch of runs.
 #[derive(Debug, Clone)]
@@ -66,6 +74,8 @@ pub struct Config {
     pub max_poll_delay: u64,
     /// The length of the e2e test file in bytes.
     pub file_len: usize,
+    /// The length of the idle scenario's measurement window in seconds.
+    pub idle_secs: u64,
     /// Where records are appended; `None` writes them to stdout.
     pub records: Option<PathBuf>,
 }
@@ -163,6 +173,19 @@ pub async fn run(config: &Config) -> Result<Summary> {
             old_build.cleanup();
             outcome?;
         }
+        Scenario::Idle => {
+            // The idle scenario spawns only the seeder. The record still
+            // carries a fetcher provenance, so identify the configured
+            // fetcher binary even though idle never spawns it.
+            let binaries = Binaries {
+                seeder: provenance::binary_provenance(&config.seeder_bin)?,
+                fetcher: provenance::binary_provenance(&config.fetcher_bin)?,
+            };
+            for run_index in 0..config.runs {
+                let record = idle_run(config, run_index, &binaries).await?;
+                summary.add(&record, &mut sink)?;
+            }
+        }
     }
     Ok(summary)
 }
@@ -188,6 +211,11 @@ fn validate_config(config: &Config) -> Result<()> {
         }
         Scenario::Upgrade => {
             check_binary(&config.fetcher_bin, "--fetcher-bin")?;
+        }
+        Scenario::Idle => {
+            // The idle scenario spawns only the seeder; the fetcher binary
+            // never runs.
+            check_binary(&config.seeder_bin, "--seeder-bin")?;
         }
     }
     Ok(())
@@ -478,6 +506,10 @@ struct RunFacts<'a> {
     start: Instant,
     binaries: &'a Binaries,
     outcome: Outcome,
+    /// Whether a fetched file's digest matched. The seed-fetch and upgrade
+    /// scenarios set this from the fetch result; the idle scenario fetches
+    /// nothing, so it sets false even when the outcome is Pass.
+    digest_match: bool,
     subject: Subject,
     expected_digest: &'a str,
     fetch_digest: Option<String>,
@@ -498,7 +530,7 @@ impl RunFacts<'_> {
             outcome: self.outcome,
             duration_ms: self.start.elapsed().as_millis(),
             evidence: Evidence {
-                digest_match: self.outcome == Outcome::Pass,
+                digest_match: self.digest_match,
                 expected_digest: self.expected_digest.to_owned(),
                 fetch_digest: self.fetch_digest,
                 fetcher_alive_at_exit: self.fetcher_alive,
@@ -579,6 +611,7 @@ async fn seed_fetch_run_body(
             start,
             binaries,
             outcome,
+            digest_match: false,
             subject: Subject::Seeder,
             expected_digest: &expected_digest,
             fetch_digest: None,
@@ -640,6 +673,7 @@ async fn seed_fetch_run_body(
         start,
         binaries,
         outcome,
+        digest_match,
         subject: Subject::Fetcher,
         expected_digest: &expected_digest,
         fetch_digest,
@@ -648,6 +682,106 @@ async fn seed_fetch_run_body(
         seeder_cpu,
         fetcher_cpu,
         subject_log: &fetch_log,
+    }
+    .record())
+}
+
+/// One idle run: the seeder binary seeds a fresh file and stays resident for
+/// a fixed measurement window, with no fetcher. The record's seeder CPU
+/// seconds cover the whole seeder lifetime, including the seeding phase, so
+/// the number is the seeding-plus-idle reference, not an idle-only figure.
+///
+/// Every spawned child is killed and reaped on every exit path, so an error
+/// after a spawn never orphans a live child (see ChildPool).
+async fn idle_run(config: &Config, run_index: usize, binaries: &Binaries) -> Result<Record> {
+    let mut pool = ChildPool::new();
+    let result = idle_run_body(config, run_index, binaries, &mut pool).await;
+    // Kill and reap every spawned child on every exit path. Idempotent on the
+    // success path, where the body already reaped the child.
+    pool.kill_all().await;
+    result
+}
+
+/// The idle run body; the spawned seeder is tracked in `pool`, which the
+/// wrapper kills and reaps on every exit path.
+async fn idle_run_body(
+    config: &Config,
+    run_index: usize,
+    binaries: &Binaries,
+    pool: &mut ChildPool,
+) -> Result<Record> {
+    let start = Instant::now();
+    let seed_dir = tempfile::TempDir::new().context("create seed temp dir")?;
+    let testfile = seed_dir.path().join("testfile");
+    write_test_file(&testfile, config.file_len)?;
+    // The seeder seeds a real file, so its digest is honest evidence the
+    // file exists, even though the idle scenario fetches nothing.
+    let expected_digest = provenance::sha256_file(&testfile)?;
+
+    let state_dir = seed_dir.path().join("state");
+    let log = log_path_for(run_index, seed_dir.path(), "seed.log");
+    let seeder_idx = pool.spawn(
+        &config.seeder_bin,
+        seed_dir.path(),
+        &state_dir,
+        &["seed", "testfile"],
+        &log,
+    )?;
+    let mut tracker = ProgressTracker::new(&log, &state_dir);
+
+    // The window is the fixed measurement window: the seeder seeds the file,
+    // then stays resident for the rest of idle_secs. Seeding a default-length
+    // file converges well inside the window, so the CPU sample at the end
+    // covers seeding plus idle steady state. The runner does not subtract
+    // seeding CPU; the whole-lifetime number is the fixed reference.
+    sleep(Duration::from_secs(config.idle_secs)).await;
+
+    // Sample CPU before any reap: reaping the child removes its proc entry,
+    // and tokio clears the child's pid once it has been polled to completion.
+    let seeder_cpu = pool.watch(seeder_idx).cpu_seconds();
+    pool.watch(seeder_idx).poll()?;
+    let seeder_alive = !pool.watch(seeder_idx).exited();
+    tracker.sample();
+    // The share key at window end is the evidence the share stayed seeded
+    // through the window.
+    let share_seeded = observe::read_state_file(&state_dir, "share_key").is_some();
+
+    // The idle run passes when the seeder stayed alive and the share stayed
+    // seeded through the window. A dead seeder is DeadProcess; a live seeder
+    // that never announced a share key never converged, which classify
+    // reports by its progress.
+    let outcome = if seeder_alive && share_seeded {
+        Outcome::Pass
+    } else {
+        classify(&ClassificationInput {
+            digest_match: false,
+            fetcher: ProcessState::NotStarted,
+            seeder: pool.watch(seeder_idx).state(),
+            fetcher_progress: false,
+            seeder_progress: tracker
+                .progressing(Instant::now(), Duration::from_secs(config.max_poll_delay)),
+        })
+    };
+
+    pool.watch(seeder_idx).kill_wait().await;
+
+    Ok(RunFacts {
+        config,
+        run_index,
+        start,
+        binaries,
+        outcome,
+        // The idle scenario fetches nothing, so no fetched file matched a
+        // digest, even when the outcome is Pass.
+        digest_match: false,
+        subject: Subject::Seeder,
+        expected_digest: &expected_digest,
+        fetch_digest: None,
+        fetcher_alive: false,
+        seeder_alive,
+        seeder_cpu,
+        fetcher_cpu: None,
+        subject_log: &log,
     }
     .record())
 }
@@ -728,6 +862,7 @@ async fn upgrade_run_body(
             start,
             binaries,
             outcome,
+            digest_match: false,
             subject: Subject::Seeder,
             expected_digest: &expected_digest,
             fetch_digest: None,
@@ -805,6 +940,7 @@ async fn upgrade_run_body(
         start,
         binaries,
         outcome,
+        digest_match,
         subject: Subject::Fetcher,
         expected_digest: &expected_digest,
         fetch_digest,
@@ -935,5 +1071,60 @@ mod tests {
         drop(sink);
         let contents = std::fs::read_to_string(&path).unwrap();
         assert_eq!(contents.lines().count(), 3);
+    }
+
+    #[test]
+    fn idle_record_keeps_digest_match_false_on_a_pass_outcome() {
+        // The idle scenario passes when the seeder stays alive and seeded,
+        // with no fetcher and no fetched file. Its record therefore carries
+        // outcome Pass but digest_match false, and the record pipeline must
+        // not derive digest_match from the outcome.
+        let config = Config {
+            scenario: Scenario::Idle,
+            seeder_bin: PathBuf::from("bin"),
+            fetcher_bin: PathBuf::from("bin"),
+            old_ref: String::new(),
+            runs: 1,
+            max_poll_delay: DEFAULT_MAX_POLL_DELAY,
+            file_len: DEFAULT_TEST_FILE_LEN,
+            idle_secs: DEFAULT_IDLE_SECS,
+            records: None,
+        };
+        let binaries = Binaries {
+            seeder: Provenance {
+                path: "bin".to_owned(),
+                sha256: "aa".to_owned(),
+            },
+            fetcher: Provenance {
+                path: "bin".to_owned(),
+                sha256: "aa".to_owned(),
+            },
+        };
+        let record = RunFacts {
+            config: &config,
+            run_index: 0,
+            start: Instant::now(),
+            binaries: &binaries,
+            outcome: Outcome::Pass,
+            digest_match: false,
+            subject: Subject::Seeder,
+            expected_digest: "dd",
+            fetch_digest: None,
+            fetcher_alive: false,
+            seeder_alive: true,
+            seeder_cpu: Some(1.25),
+            fetcher_cpu: None,
+            subject_log: Path::new("missing.log"),
+        }
+        .record();
+        assert_eq!(record.scenario, "idle");
+        assert_eq!(record.outcome, Outcome::Pass);
+        assert!(!record.evidence.digest_match);
+        assert!(record.evidence.seeder_alive_at_exit);
+        assert!(!record.evidence.fetcher_alive_at_exit);
+        assert_eq!(record.evidence.subject, Subject::Seeder);
+        assert_eq!(record.evidence.seeder_cpu_seconds, Some(1.25));
+        assert_eq!(record.evidence.fetcher_cpu_seconds, None);
+        assert_eq!(record.evidence.fetch_digest, None);
     }
 }

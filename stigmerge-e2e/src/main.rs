@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 use clap::Parser;
 
-use crate::runner::{Config, Scenario, DEFAULT_MAX_POLL_DELAY, DEFAULT_TEST_FILE_LEN};
+use crate::runner::{
+    Config, Scenario, DEFAULT_IDLE_SECS, DEFAULT_MAX_POLL_DELAY, DEFAULT_TEST_FILE_LEN,
+};
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +53,11 @@ struct Args {
     /// The length of the e2e test file in bytes.
     #[arg(long, default_value_t = DEFAULT_TEST_FILE_LEN)]
     file_len: usize,
+
+    /// The length of the idle scenario's measurement window in seconds; the
+    /// seeder seeds a file and stays resident for this long with no fetcher.
+    #[arg(long, default_value_t = DEFAULT_IDLE_SECS)]
+    idle_secs: u64,
 
     /// Append one record per run to this file (default: stdout).
     #[arg(long)]
@@ -103,6 +110,7 @@ async fn run(args: Args) -> Result<runner::Summary> {
         runs: args.runs,
         max_poll_delay: args.max_poll_delay,
         file_len: args.file_len,
+        idle_secs: args.idle_secs,
         records: args.records,
     };
     runner::run(&config).await
