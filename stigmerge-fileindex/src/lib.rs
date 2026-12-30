@@ -10,7 +10,7 @@ use flume::{unbounded, Receiver, Sender};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{File, OpenOptions},
-    io::{AsyncReadExt, AsyncSeekExt},
+    io::AsyncReadExt,
     select, spawn,
     sync::watch,
     task::JoinSet,
@@ -359,59 +359,72 @@ impl Indexer {
         let file_meta = fh.metadata().await?;
         let mut payload = PayloadSpec::default();
 
-        let (task_tx, task_rx) = unbounded::<Option<ScanTask>>();
+        let (chunk_tx, chunk_rx) = unbounded::<Option<ScanTask>>();
         let (result_tx, result_rx) = unbounded::<ScanResult>();
+        let (pool_tx, pool_rx) = unbounded::<Vec<u8>>();
         let mut scanners = JoinSet::new();
 
-        let file_len = TryInto::<usize>::try_into(file_meta.len()).unwrap();
-        let n_tasks = file_len / INDEX_BUFFER_SIZE
-            + if !file_len.is_multiple_of(INDEX_BUFFER_SIZE) {
-                1
-            } else {
-                0
-            };
+        let n_cpus = num_cpus::get();
 
-        for scan_index in 0..n_tasks {
-            let scan_task = ScanTask {
-                offset: scan_index * INDEX_BUFFER_SIZE,
-                fh: File::open(file.as_ref()).await?,
-            };
-            task_tx.send_async(Some(scan_task)).await?;
+        // Fill the pool with one buffer per scanner. The reader takes a
+        // buffer from the pool before each read, which bounds in-flight
+        // memory to the pool size times INDEX_BUFFER_SIZE.
+        for _ in 0..n_cpus {
+            pool_tx.send_async(vec![0u8; INDEX_BUFFER_SIZE]).await?;
         }
-        task_tx.send_async(None).await?;
 
-        for _ in 0..num_cpus::get() {
+        for _ in 0..n_cpus {
             scanners.spawn(Self::scan(
-                task_tx.clone(),
-                task_rx.clone(),
+                chunk_tx.clone(),
+                chunk_rx.clone(),
+                pool_tx.clone(),
                 result_tx.clone(),
             ));
         }
 
         let digest_progress_tx = self.digest_progress_tx.clone();
         let file_len = file_meta.len();
-        let digest_task = spawn(async move {
-            let mut buf = vec![0; INDEX_BUFFER_SIZE];
+        // The reader task reads the file in file order, updates the payload
+        // digest sequentially, and forwards each chunk buffer to a scanner.
+        let reader_task = spawn(async move {
             let mut payload_digest = Sha256::new();
-            loop {
-                let mut total_rd = 0;
-                while total_rd < INDEX_BUFFER_SIZE {
-                    let rd = fh.read(&mut buf[total_rd..INDEX_BUFFER_SIZE]).await?;
-                    if rd == 0 {
+            let mut offset = 0usize;
+            let read_result: Result<()> = async {
+                loop {
+                    let mut buf = pool_rx.recv_async().await?;
+                    let mut total_rd = 0;
+                    while total_rd < INDEX_BUFFER_SIZE {
+                        let rd = fh.read(&mut buf[total_rd..INDEX_BUFFER_SIZE]).await?;
+                        if rd == 0 {
+                            break;
+                        }
+                        total_rd += rd;
+
+                        digest_progress_tx.send_modify(|p| {
+                            p.length = file_len;
+                            p.position += TryInto::<u64>::try_into(rd).unwrap();
+                        });
+                    }
+                    if total_rd == 0 {
                         break;
                     }
-                    total_rd += rd;
-
-                    digest_progress_tx.send_modify(|p| {
-                        p.length = file_len;
-                        p.position += TryInto::<u64>::try_into(rd).unwrap();
-                    });
+                    payload_digest.update(&buf[..total_rd]);
+                    let scan_task = ScanTask {
+                        offset,
+                        buf,
+                        len: total_rd,
+                    };
+                    offset += total_rd;
+                    chunk_tx.send_async(Some(scan_task)).await?;
                 }
-                if total_rd == 0 {
-                    break;
-                }
-                payload_digest.update(&buf[..total_rd]);
+                Ok(())
             }
+            .await;
+            // Send the terminator on every exit path. Tombstone forwarding
+            // passes it to every scanner, so a failed read cannot strand
+            // the scanners waiting for chunks.
+            let _ = chunk_tx.send_async(None).await;
+            read_result?;
             Ok::<[u8; 32], Error>(payload_digest.finalize().into())
         });
 
@@ -441,9 +454,9 @@ impl Indexer {
             }
         }
 
-        // Task and result channels should be empty. Dropping them defensively
+        // Pool and result channels should be empty. Dropping them defensively
         // to force any unexpected receive still running to error noisily.
-        drop(task_tx);
+        drop(pool_tx);
         drop(result_tx);
 
         scan_results.sort_by_key(|r| r.piece_index);
@@ -453,51 +466,34 @@ impl Indexer {
             payload.length += payload.pieces[payload.pieces.len() - 1].length;
         }
 
-        let payload_digest = digest_task.await??;
+        let payload_digest = reader_task.await??;
         payload.digest = payload_digest;
         Ok(payload)
     }
 
-    /// Process filesystem scanning tasks from a channel.
+    /// Process scan tasks from a channel. Each task holds a pool buffer;
+    /// the scanner hashes the pieces in the buffer, then returns the buffer
+    /// to the pool for the reader to reuse.
     async fn scan(
-        task_tx: Sender<Option<ScanTask>>,
-        task_rx: Receiver<Option<ScanTask>>,
+        chunk_tx: Sender<Option<ScanTask>>,
+        chunk_rx: Receiver<Option<ScanTask>>,
+        pool_tx: Sender<Vec<u8>>,
         result_tx: Sender<ScanResult>,
     ) -> Result<()> {
         loop {
-            match task_rx.recv_async().await {
+            match chunk_rx.recv_async().await {
                 Ok(None) => {
                     // Create tombstones on channels to wake the next receiver.
-                    task_tx.send_async(None).await?;
+                    chunk_tx.send_async(None).await?;
                     return Ok(());
                 }
-                Ok(Some(mut scan_task)) => {
-                    scan_task
-                        .fh
-                        .seek(std::io::SeekFrom::Start(scan_task.offset.try_into()?))
-                        .await?;
-                    let mut total_rd = 0;
-                    let mut buf = vec![0u8; INDEX_BUFFER_SIZE];
-                    while total_rd < INDEX_BUFFER_SIZE {
-                        let rd = scan_task
-                            .fh
-                            .read(&mut buf[total_rd..INDEX_BUFFER_SIZE])
-                            .await?;
-                        if rd == 0 {
-                            break;
-                        }
-                        total_rd += rd;
-                    }
-                    if total_rd == 0 {
-                        return Ok(());
-                    }
-
-                    let mut offset = 0;
-                    while offset < total_rd {
-                        let piece_index = (scan_task.offset + offset) / PIECE_SIZE_BYTES;
-                        let piece_length = min(PIECE_SIZE_BYTES, total_rd - offset);
+                Ok(Some(ScanTask { offset, buf, len })) => {
+                    let mut piece_offset = 0;
+                    while piece_offset < len {
+                        let piece_index = (offset + piece_offset) / PIECE_SIZE_BYTES;
+                        let piece_length = min(PIECE_SIZE_BYTES, len - piece_offset);
                         let mut piece_digest = Sha256::new();
-                        piece_digest.update(&buf[offset..offset + piece_length]);
+                        piece_digest.update(&buf[piece_offset..piece_offset + piece_length]);
                         let mut piece = PayloadPiece {
                             digest: [0u8; 32],
                             length: piece_length,
@@ -505,8 +501,13 @@ impl Indexer {
                         piece.digest = piece_digest.finalize().into();
                         let scan_result = ScanResult { piece_index, piece };
                         result_tx.send_async(scan_result).await?;
-                        offset += PIECE_SIZE_BYTES;
+                        piece_offset += PIECE_SIZE_BYTES;
                     }
+                    // Return the buffer to the pool for the reader to reuse.
+                    // The reader exits after the final chunk, so the pool may
+                    // be closed when this runs; dropping the buffer is then
+                    // harmless.
+                    let _ = pool_tx.send_async(buf).await;
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -607,10 +608,13 @@ impl PayloadSpec {
     }
 }
 
+/// A chunk the reader sends to a scanner. The buffer comes from the pool and
+/// is always INDEX_BUFFER_SIZE long; len counts the valid bytes in it.
 #[derive(Debug)]
 struct ScanTask {
     offset: usize,
-    fh: File,
+    buf: Vec<u8>,
+    len: usize,
 }
 
 #[derive(Debug)]
