@@ -1317,9 +1317,10 @@ async fn test_fetcher_completes_when_have_map_completes() {
     let cancel = CancellationToken::new();
     let fetcher_task = tokio::spawn(fetcher.run(cancel.clone(), Retry::default()));
 
-    // Production resolves each share key after spawning the fetcher, which
-    // registers the peer's have map with the lease manager; mirror that so the
-    // pool can acquire leases (the fetch loop does not seed peers itself).
+    // The fetch loop registers each initial share's peer with the lease
+    // manager itself, so the pool can acquire leases. This extra resolve
+    // mirrors the production resolver notification, which re-registers the
+    // peer and later delivers the updated have map.
     resolver
         .add_share(&share_record)
         .await

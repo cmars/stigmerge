@@ -423,6 +423,12 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
         let task_cancel = cancel.child_token();
 
         for remote_share in self.initial_shares.iter() {
+            // Register the peer's have map before spawning its pool: the lease
+            // manager rejects leases from peers it does not know, so without
+            // this the pool's first pop_piece fails with NoMatchingPieces.
+            self.piece_lease_manager
+                .add_peer(&remote_share.key, &remote_share.have_map)
+                .await;
             let remote_share_key = remote_share.key.clone();
             let remote_share = Arc::new(remote_share.clone());
             let pool = FetchPool::new(FetchPoolParams {
@@ -451,6 +457,16 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                 match restart_at {
                     Some(at) => time::sleep_until(at).await,
                     None => std::future::pending::<()>().await,
+                }
+            };
+            // Only offer the pool-exit arm while a pool is actually running.
+            // An empty JoinSet makes join_next_with_id() ready immediately with
+            // None, which would spin the loop and swallow the restart timer.
+            let join_next = async {
+                if tasks.is_empty() {
+                    std::future::pending::<Option<_>>().await
+                } else {
+                    tasks.join_next_with_id().await
                 }
             };
             select! {
@@ -553,7 +569,7 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                         }
                     }
                 }
-                res = tasks.join_next_with_id() => {
+                res = join_next => {
                     let (id, res) = match res {
                         Some(res) => res?,
                         None => continue,
