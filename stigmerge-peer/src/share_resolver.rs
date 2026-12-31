@@ -38,7 +38,7 @@ pub enum HaveMapSource {
 /// optimistic stand-in for a seeder that has not published its have-map record
 /// yet. The wanted-piece plan comes from the index, so a full map only widens
 /// what the lease manager may offer; the seeder rejects pieces it lacks.
-fn assumed_full_have_map(index: &stigmerge_fileindex::Index) -> PieceMap {
+pub fn assumed_full_have_map(index: &stigmerge_fileindex::Index) -> PieceMap {
     let n_pieces = index.payload().pieces().len();
     let mut have_map = PieceMap::new();
     for piece_index in 0..n_pieces {

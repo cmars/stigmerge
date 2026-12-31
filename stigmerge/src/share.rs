@@ -7,7 +7,7 @@ use path_absolutize::Absolutize;
 use stigmerge_fileindex::{Indexer, Progress};
 use stigmerge_peer::{
     content_addressable::ContentAddressable,
-    fetcher, index_digest_mismatch,
+    fetcher, index_digest_mismatch, is_key_not_found,
     peer_gossip::{self, PeerGossip},
     piece_verifier,
     proto::Digest,
@@ -208,12 +208,30 @@ impl<C: Connection + Clone + Send + Sync + 'static> Share<C> {
                             .routing_context()
                             .api()
                             .import_remote_private_route(header.route_data().to_vec())?;
-                        let have_map = StableHaveMap::read_remote(
+                        let have_map = match StableHaveMap::read_remote(
                             &mut self.conn,
                             header.have_map().unwrap().key(),
                             &index,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(have_map) => have_map,
+                            // The bootstrap resolve already required the share
+                            // header and index to exist — a share is discoverable
+                            // only via its header — so a missing have-map record
+                            // is necessarily ephemeral: the seeder creates the
+                            // record but writes it only on its first sync.
+                            // Assuming the peer has every piece is safe and
+                            // self-resolving (the wanted-piece plan comes from the
+                            // index and the seeder's `has_piece` guard replies
+                            // `None` for pieces it lacks), and the T11 per-peer
+                            // restart backoff throttles that window. Mirrors the
+                            // resolver's fallback in `share_resolver.rs`.
+                            Err(err) if is_key_not_found(&err) => {
+                                share_resolver::assumed_full_have_map(&index)
+                            }
+                            Err(err) => return Err(err),
+                        };
 
                         // Store the remote share
                         remote_shares.push(RemoteShareInfo {
@@ -1088,7 +1106,18 @@ mod tests {
         dir: PathBuf,
     }
 
-    async fn fetch_mode_stub(tag: &str) -> FetchStub {
+    /// How the stubbed have-map record read answers: the seeder has published
+    /// its have-map record (`Published`, the empty value materialized on the
+    /// test node), or the record is not yet in the DHT and veilid answers
+    /// `KeyNotFound` (`KeyNotFound`, the window between the seeder creating
+    /// the record and writing it on its first sync).
+    #[derive(Clone, Copy)]
+    enum HaveMapRead {
+        Published,
+        KeyNotFound,
+    }
+
+    async fn fetch_mode_stub(tag: &str, have_map_read: HaveMapRead) -> FetchStub {
         let dir =
             std::env::temp_dir().join(format!("stigmerge-modeB1-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -1223,7 +1252,12 @@ mod tests {
                         }));
                     }
                     if key == hook_have_key {
-                        return Ok(Some(have_value.clone()));
+                        return match have_map_read {
+                            HaveMapRead::Published => Ok(Some(have_value.clone())),
+                            HaveMapRead::KeyNotFound => {
+                                Err(VeilidAPIError::key_not_found(key.opaque()))
+                            }
+                        };
                     }
                     // Local records the announcer and seeder create read
                     // nothing back; empty values are the tested-empty shape.
@@ -1328,7 +1362,7 @@ mod tests {
             imports,
             handlers,
             dir,
-        } = fetch_mode_stub("b1").await;
+        } = fetch_mode_stub("b1", HaveMapRead::Published).await;
 
         let mut share = Share::new(
             conn,
@@ -1400,6 +1434,51 @@ mod tests {
             "the resolver's handler chain must not hold a dead fetcher \n\
              notifier after fetch-mode startup; a closed-channel send means \n\
              one does. Captured log: {log}"
+        );
+
+        cancel.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The bootstrap resolve's have-map read failing with `KeyNotFound` must
+    /// not kill fetch-mode startup: the seeder creates the have-map record but
+    /// writes it only on its first sync, so a share resolved in that window
+    /// references a record key that is not yet in the DHT. `Share::start`
+    /// substitutes a full have map — mirroring the resolver's T11 fallback in
+    /// `share_resolver.rs` — and startup proceeds past the bootstrap instead
+    /// of dying at "failed to resolve index". Reverting the substitution makes
+    /// the bootstrap resolve skip the share, `want_index` stay `None`, and
+    /// `start` return that error; this test fails.
+    #[tokio::test]
+    async fn test_fetch_start_survives_unpublished_have_map() {
+        let FetchStub {
+            conn,
+            share_key,
+            root,
+            dir,
+            ..
+        } = fetch_mode_stub("b2-have-map-missing", HaveMapRead::KeyNotFound).await;
+
+        let mut share = Share::new(
+            conn,
+            Mode::Fetch {
+                root,
+                want_index_digest: None,
+                share_keys: vec![share_key],
+            },
+        )
+        .expect("share");
+        // `Share::start` sends the share-info event; a receiver must exist.
+        let _events = share.subscribe_events();
+        let cancel = CancellationToken::new();
+
+        let start = tokio::time::timeout(Duration::from_secs(60), share.start(cancel.clone()))
+            .await
+            .expect("Share::start must not hang");
+        assert!(
+            start.is_ok(),
+            "fetch-mode start must survive a KeyNotFound have-map read at \
+             the bootstrap, got: {start:?}"
         );
 
         cancel.cancel();
