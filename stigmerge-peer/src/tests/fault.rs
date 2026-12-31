@@ -776,8 +776,8 @@ async fn test_index_digest_mismatch_rejects_peer() {
 #[tokio::test]
 async fn test_key_not_found_drops_peer_without_retry() {
     // One content: the share the dead peer advertises. The resolver is ungated
-    // ([0u8; 32]) so the digest gate passes and resolution reaches the have-map
-    // read, where the key-not-found is injected.
+    // ([0u8; 32]) so the digest gate passes and resolution reaches the
+    // share-record read, where the key-not-found is injected.
     let advertised_file = temp_file(0x5au8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS);
     let advertised_index = Indexer::from_file(advertised_file.path())
         .await
@@ -799,7 +799,7 @@ async fn test_key_not_found_drops_peer_without_retry() {
 
     let get_dht_calls: Arc<std::sync::Mutex<Vec<(RecordKey, u32)>>> =
         Arc::new(std::sync::Mutex::new(vec![]));
-    let (advertised_key, have_map_key) = stub_share_reads(
+    let (advertised_key, _) = stub_share_reads(
         real_rc.clone(),
         &mut rc,
         &advertised_index,
@@ -808,31 +808,19 @@ async fn test_key_not_found_drops_peer_without_retry() {
     )
     .await;
 
-    // Read the share's header and index values back so the override below can
-    // keep serving them; the have-map key is the one that is gone.
-    let mut share_values = std::collections::HashMap::new();
-    for subkey in 0..2u32 {
-        let value = real_rc
-            .get_dht_value(advertised_key.clone(), subkey, false)
-            .await
-            .unwrap()
-            .expect("local DHT value");
-        share_values.insert((advertised_key.clone(), subkey), value);
-    }
-
-    // The have-map read fails with `KeyNotFound`: the share record resolves, but
-    // its paired have-map record was never published. This is the same error the
-    // production `open_dht_record`/`read_keys` path surfaces for a missing
-    // have-map record; `is_key_not_found` matches it anywhere in the chain.
+    // The share record itself is gone: reading it fails with `KeyNotFound`. This
+    // is the terminal case (unlike the have-map, which the resolver now resolves
+    // optimistically): `resolve_and_watch` propagates the error, `add_known_peer`
+    // matches `is_key_not_found`, and the peer is dropped instead of retried.
     {
-        let have_map_key = have_map_key.clone();
+        let advertised_key = advertised_key.clone();
         let get_dht_calls = get_dht_calls.clone();
         rc.get_dht_value = Arc::new(tokio::sync::Mutex::new(move |key: RecordKey, subkey, _| {
             get_dht_calls.lock().unwrap().push((key.clone(), subkey));
-            if key == have_map_key {
+            if key == advertised_key {
                 return Err(VeilidAPIError::key_not_found(key.opaque()));
             }
-            Ok(share_values.get(&(key, subkey)).cloned())
+            Ok(None)
         }));
     }
 
@@ -902,13 +890,13 @@ async fn test_key_not_found_drops_peer_without_retry() {
     // must attempt the dead key, and any retry it schedules must occur within the
     // fast backoff window.
     tokio::time::timeout(Duration::from_secs(2), async {
-        // Wait for the dead key's have-map read to be attempted at least once.
+        // Wait for the dead key's share-record read to be attempted at least once.
         loop {
             let attempted = get_dht_calls
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(key, _)| key == &have_map_key);
+                .any(|(key, _)| key == &advertised_key);
             if attempted {
                 break;
             }
@@ -923,17 +911,18 @@ async fn test_key_not_found_drops_peer_without_retry() {
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), run_handle).await;
 
-    // The dead peer is dropped after a single resolve attempt: its have-map is
-    // read exactly once and no backoff retry is scheduled. A revert would retry
-    // until the window exhausts, drawing intervals and re-reading the have map.
-    let have_map_reads = get_dht_calls
+    // The dead peer is dropped after a single resolve attempt: its share record
+    // is read exactly once and no backoff retry is scheduled. A revert would
+    // retry until the window exhausts, drawing intervals and re-reading the
+    // share record.
+    let share_record_reads = get_dht_calls
         .lock()
         .unwrap()
         .iter()
-        .filter(|(key, _)| key == &have_map_key)
+        .filter(|(key, _)| key == &advertised_key)
         .count();
     assert_eq!(
-        have_map_reads, 1,
+        share_record_reads, 1,
         "the dead key must be resolved exactly once, not retried"
     );
     assert!(

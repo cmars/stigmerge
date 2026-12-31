@@ -9,6 +9,7 @@ use stigmerge_fileindex::{Index, Indexer};
 use tokio::select;
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, trace, warn};
 use veilid_core::RecordKey;
@@ -23,7 +24,7 @@ use crate::piece_leases::{
 };
 use crate::piece_map::PieceMap;
 use crate::piece_verifier::{PieceStatus, PieceStatusNotifier, PieceVerifier};
-use crate::share_resolver::{ShareNotifier, ShareResolver};
+use crate::share_resolver::{HaveMapSource, ShareNotifier, ShareResolver};
 use crate::types::{FileBlockFetch, LocalShareInfo, PieceState, RemoteShareInfo};
 use crate::{piece_verifier, Error, Result, Retry};
 
@@ -47,6 +48,17 @@ pub struct Fetcher<C: Connection> {
     piece_lease_manager: PieceLeaseManager,
 
     initial_shares: Vec<RemoteShareInfo>,
+
+    /// Per-peer pool-restart backoff, keyed by remote share key. Grows on
+    /// consecutive pool exits and resets when a re-resolve returns the peer's
+    /// real (published) have map. Persists across `fetch` invocations so a peer
+    /// that keeps exiting stays throttled.
+    peer_restarts: HashMap<RecordKey, PeerRestartBackoff>,
+
+    /// Peers whose pool restart is scheduled, keyed by remote share key with
+    /// the earliest instant the restart is allowed. Drives the `fetch` loop's
+    /// restart timer arm; empty means no peer is throttled.
+    pending_restarts: HashMap<RecordKey, time::Instant>,
 }
 
 #[derive(Debug)]
@@ -94,6 +106,88 @@ pub enum Status {
         verify_length: u64,
     },
     Done,
+}
+
+/// Per-peer backoff for restarting a fetch pool after it exits.
+///
+/// A fetch pool exits when it can offer nothing more (for example the peer's
+/// have map has not arrived yet, so the lease manager has no piece to grant).
+/// Re-resolving and restarting immediately on every exit hot-loops on such a
+/// peer. Each peer therefore gets its own [`PeerRestartBackoff`], keyed by
+/// remote share key: the delay grows on consecutive pool exits (initial
+/// 500 ms, doubling to a 30 s max) and resets when a re-resolve returns the
+/// peer's real (published) have map, so a peer that becomes productive is
+/// resumed promptly instead of staying throttled.
+///
+/// The total capped delay is 60 s: once the cumulative applied delay reaches
+/// the cap the backoff resets, so a peer is never throttled or retried forever
+/// (it is never permanently evicted). The fetcher enforces the delay with a
+/// timer arm, never by sleeping in its `select!` loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeerRestartBackoff {
+    /// Delay before the next pool restart; doubles on consecutive exits.
+    delay: Duration,
+    /// Cumulative delay applied across exits, compared against the total cap.
+    total_applied: Duration,
+    /// Consecutive pool exits recorded since the last reset.
+    restarts: usize,
+}
+
+impl PeerRestartBackoff {
+    /// Delay before the first throttled pool restart.
+    const INITIAL_DELAY: Duration = Duration::from_millis(500);
+    /// Upper bound on a single restart delay.
+    const MAX_DELAY: Duration = Duration::from_secs(30);
+    /// Total capped cumulative delay: once the applied delay reaches this, the
+    /// backoff resets so the peer keeps being retried (never evicted).
+    const TOTAL_CAP: Duration = Duration::from_secs(60);
+
+    fn new() -> Self {
+        Self {
+            delay: Self::INITIAL_DELAY,
+            total_applied: Duration::ZERO,
+            restarts: 0,
+        }
+    }
+
+    /// Record a pool exit and return the delay to wait before restarting the
+    /// peer's pool. The delay doubles on consecutive exits up to [`MAX_DELAY`]
+    /// (500 ms, 1 s, 2 s, ...). Once the cumulative applied delay reaches the
+    /// total cap, the backoff resets so the peer is retried from the initial
+    /// delay again rather than being throttled forever.
+    fn record_pool_exit(&mut self) -> Duration {
+        self.restarts += 1;
+        let delay = self.delay;
+        self.total_applied += delay;
+        self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+        if self.total_applied >= Self::TOTAL_CAP {
+            // Total cap reached: give the peer a fresh start so it keeps being
+            // retried promptly instead of being throttled or evicted forever.
+            self.reset();
+        }
+        delay
+    }
+
+    /// Reset the backoff to the initial delay. The fetcher calls this when a
+    /// re-resolve returns the peer's real (published) have map, so a peer that
+    /// has become productive is resumed promptly.
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// The current delay (before the next doubling). Test-only accessor: the
+    /// fetcher drives the backoff through `record_pool_exit`/`reset` and the
+    /// unit tests assert on this.
+    #[cfg(test)]
+    fn current_delay(&self) -> Duration {
+        self.delay
+    }
+
+    /// Consecutive pool exits recorded since the last reset. Test-only, as above.
+    #[cfg(test)]
+    fn restarts(&self) -> usize {
+        self.restarts
+    }
 }
 
 impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
@@ -160,6 +254,9 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
             piece_lease_manager,
 
             initial_shares,
+
+            peer_restarts: HashMap::new(),
+            pending_restarts: HashMap::new(),
         }
     }
 
@@ -344,7 +441,60 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
         }
 
         loop {
+            // Arm the earliest scheduled peer restart. While a peer is throttled
+            // this sleep is what keeps the loop from spinning on its pool exit;
+            // it is superseded by any share/piece event or by `cancel`, and
+            // parks forever when no peer is throttled. The delay is never slept
+            // inside a select arm body.
+            let restart_at = self.pending_restarts.values().min().copied();
+            let restart_sleep = async {
+                match restart_at {
+                    Some(at) => time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             select! {
+                _ = restart_sleep => {
+                    // A peer's backoff window elapsed: re-resolve it and restart
+                    // its pool. The re-resolve reads the peer's current have map;
+                    // a real (published) map resets that peer's backoff so it is
+                    // resumed promptly rather than staying throttled.
+                    let now = time::Instant::now();
+                    let due: Vec<RecordKey> = self
+                        .pending_restarts
+                        .iter()
+                        .filter(|(_, &at)| at <= now)
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for remote_share_key in due {
+                        let remote_share =
+                            self.share_resolver.add_share(&remote_share_key).await?;
+                        self.pending_restarts.remove(&remote_share_key);
+                        if self.share_resolver.have_map_source(&remote_share_key).await
+                            == Some(HaveMapSource::Published)
+                        {
+                            if let Some(backoff) = self.peer_restarts.get_mut(&remote_share_key) {
+                                backoff.reset();
+                            }
+                        }
+                        self.piece_lease_manager
+                            .add_peer(&remote_share.key, &remote_share.have_map)
+                            .await;
+                        let pool = FetchPool::new(FetchPoolParams {
+                            conn: self.conn.clone(),
+                            local_share: self.share.clone(),
+                            remote_share: Arc::new(remote_share),
+                            piece_verifier: self.piece_verifier.clone(),
+                            piece_lease_manager: self.piece_lease_manager.clone(),
+                        });
+                        {
+                            let task_cancel = task_cancel.child_token();
+                            let handle = tasks.spawn(pool.run(task_cancel));
+                            task_shares.insert(handle.id(), remote_share_key.clone());
+                            share_tasks.insert(remote_share_key, handle);
+                        }
+                    }
+                }
                 _ = cancel.cancelled() => {
                     for handle in share_tasks.values() {
                         handle.abort();
@@ -418,28 +568,28 @@ impl<C: Connection + Clone + Send + Sync + 'static> Fetcher<C> {
                     };
                     share_tasks.remove(&remote_share_key);
 
-                    // Re-resolving reads the peer's current have map (the
-                    // resolver does not serve a cached share). Register it
-                    // before the restarted pool asks for leases, so the pool
-                    // does not race the resolver's notification back through
-                    // the fetch loop with a stale or missing map.
-                    let remote_share = self.share_resolver.add_share(&remote_share_key).await?;
-                    self.piece_lease_manager
-                        .add_peer(&remote_share.key, &remote_share.have_map)
-                        .await;
-                    let pool = FetchPool::new(FetchPoolParams {
-                        conn: self.conn.clone(),
-                        local_share: self.share.clone(),
-                        remote_share: Arc::new(remote_share),
-                        piece_verifier: self.piece_verifier.clone(),
-                        piece_lease_manager: self.piece_lease_manager.clone(),
-                    });
-                    {
-                        let task_cancel = task_cancel.child_token();
-                        let handle = tasks.spawn(pool.run(task_cancel));
-                        task_shares.insert(handle.id(), remote_share_key.clone());
-                        share_tasks.insert(remote_share_key, handle);
-                    }
+                    // Record this pool exit and schedule a delayed re-resolve +
+                    // restart instead of doing it inline. Re-resolving and
+                    // restarting immediately on every exit hot-loops on a peer
+                    // whose have map has not arrived: the lease manager grants
+                    // nothing, the pool exits at once, and the fetcher spins.
+                    // The per-peer backoff grows the delay on consecutive exits;
+                    // the loop's restart timer arm performs the re-resolve when
+                    // the delay elapses and resets the backoff when the re-resolve
+                    // returns the peer's real (published) have map. The delay is
+                    // enforced by the timer arm, never by sleeping in this select.
+                    let delay = self
+                        .peer_restarts
+                        .entry(remote_share_key.clone())
+                        .or_insert_with(PeerRestartBackoff::new)
+                        .record_pool_exit();
+                    debug!(
+                        key = ?remote_share_key,
+                        delay_ms = delay.as_millis() as u64,
+                        "pool exited; peer restart scheduled after backoff",
+                    );
+                    self.pending_restarts
+                        .insert(remote_share_key, time::Instant::now() + delay);
                 }
                 res = self.piece_verified_rx.recv_async() => {
                     let piece_status = res?;
@@ -653,5 +803,115 @@ impl<C: Connection + Clone + Send + Sync + 'static> FetchPool<C> {
             .into_iter()
             .find(|res| res.is_err())
             .unwrap_or(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeerRestartBackoff;
+    use std::time::Duration;
+
+    /// Consecutive pool exits double the restart delay from the initial 500 ms
+    /// up to the 30 s ceiling: 500 ms, 1 s, 2 s, 4 s, 8 s, 16 s, 30 s. This is
+    /// the "increasing delays" half of the backoff contract; a fixed or
+    /// always-reset delay would fail it.
+    #[test]
+    fn peer_restart_backoff_delay_increases_on_consecutive_pool_exits() {
+        let mut backoff = PeerRestartBackoff::new();
+        let expected = [
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(30),
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            let got = backoff.record_pool_exit();
+            assert_eq!(&got, want, "pool exit {} delay", i + 1);
+        }
+        assert!(
+            expected.windows(2).all(|w| w[0] < w[1]),
+            "delays must strictly increase up to the ceiling"
+        );
+    }
+
+    /// A peer that publishes a real (published) have map gets its backoff reset,
+    /// so the next pool exit retries at the initial delay instead of the grown
+    /// one. This is "prompt resume": the peer is throttled only until it becomes
+    /// productive, then resumes promptly. The fetcher triggers this reset when a
+    /// re-resolve returns a `Published` have map.
+    #[test]
+    fn peer_restart_backoff_real_have_map_reset_resumes_promptly() {
+        let mut backoff = PeerRestartBackoff::new();
+        // Two pool exits grow the delay past the initial value.
+        backoff.record_pool_exit(); // returns 500 ms
+        backoff.record_pool_exit(); // returns 1 s
+        assert!(
+            backoff.current_delay() > PeerRestartBackoff::INITIAL_DELAY,
+            "the peer must be throttled (delay grown past the initial) before the reset"
+        );
+        let throttled_delay = backoff.current_delay();
+
+        // The fetcher resets when a re-resolve returns the peer's real map.
+        backoff.reset();
+        assert_eq!(
+            backoff.current_delay(),
+            PeerRestartBackoff::INITIAL_DELAY,
+            "reset must return the backoff to the initial delay"
+        );
+        assert_eq!(
+            backoff.restarts(),
+            0,
+            "reset must clear the consecutive-exit count"
+        );
+
+        // The next pool exit retries at the initial delay, not the grown one: the
+        // peer resumes promptly instead of staying throttled.
+        let resumed = backoff.record_pool_exit();
+        assert_eq!(
+            resumed,
+            PeerRestartBackoff::INITIAL_DELAY,
+            "after the reset the peer must retry at the initial delay"
+        );
+        assert!(
+            resumed < throttled_delay,
+            "the resumed delay must be shorter than the grown (throttled) delay"
+        );
+    }
+
+    /// Distinguishes "throttled" from "hung": a single delay never exceeds the
+    /// 30 s ceiling, and the 60 s total cap resets the backoff so the peer keeps
+    /// being retried. A hung fetcher would stop retrying entirely; a throttled
+    /// one retries at bounded delays and is never permanently evicted.
+    #[test]
+    fn peer_restart_backoff_total_cap_resets_so_peer_is_never_evicted() {
+        let mut backoff = PeerRestartBackoff::new();
+        let mut reached_cap_and_resumed = false;
+        for _ in 0..20 {
+            let delay = backoff.record_pool_exit();
+            assert!(
+                delay <= PeerRestartBackoff::MAX_DELAY,
+                "a single delay must never exceed the ceiling (throttled, not hung)"
+            );
+            if backoff.restarts() == 0 {
+                // The total cap was just reached and the backoff reset inside this
+                // call. The next exit must retry at the initial delay: the peer is
+                // retried, never evicted.
+                let next = backoff.record_pool_exit();
+                assert_eq!(
+                    next,
+                    PeerRestartBackoff::INITIAL_DELAY,
+                    "after the total-cap reset the peer must retry at the initial delay"
+                );
+                reached_cap_and_resumed = true;
+                break;
+            }
+        }
+        assert!(
+            reached_cap_and_resumed,
+            "the total cap must be reached and the backoff reset within 20 exits"
+        );
     }
 }

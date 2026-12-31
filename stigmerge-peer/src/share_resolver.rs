@@ -15,11 +15,37 @@ use veilnet::{
 
 use crate::{
     content_addressable::ContentAddressable,
-    error::{CancelError, IndexDigestMismatch},
+    error::{is_key_not_found, CancelError, IndexDigestMismatch},
+    piece_map::PieceMap,
     record::{StableHaveMap, StableShareRecord},
     types::RemoteShareInfo,
     Error, Result, Retry,
 };
+
+/// Where a resolved share's have map came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaveMapSource {
+    /// Read from the peer's published have-map record.
+    Published,
+    /// The have-map record was not yet in the DHT (`KeyNotFound`): the seeder
+    /// creates the record in `ShareAnnounce::new` but writes it only on its
+    /// first sync, so the resolver assumed a full map and lets the seeder's
+    /// `has_piece` guard reject pieces it lacks.
+    AssumedFull,
+}
+
+/// A have map with every piece set, sized by the index's piece count: the
+/// optimistic stand-in for a seeder that has not published its have-map record
+/// yet. The wanted-piece plan comes from the index, so a full map only widens
+/// what the lease manager may offer; the seeder rejects pieces it lacks.
+fn assumed_full_have_map(index: &stigmerge_fileindex::Index) -> PieceMap {
+    let n_pieces = index.payload().pieces().len();
+    let mut have_map = PieceMap::new();
+    for piece_index in 0..n_pieces {
+        have_map.set(TryInto::<u32>::try_into(piece_index).unwrap());
+    }
+    have_map
+}
 
 #[derive(Clone)]
 pub struct ShareResolver<C: Connection> {
@@ -101,6 +127,15 @@ impl<C: Connection + Send + Sync + 'static> ShareResolver<C> {
         Ok(share_info)
     }
 
+    /// The source of the have map from the most recent resolve of `key`: whether
+    /// it was read from the peer's published record or assumed full because the
+    /// record was not yet in the DHT. `None` if `key` has never been resolved.
+    /// The fetcher uses this to tell a productive peer (real map) from one still
+    /// unproductive (assumed map) when resetting its pool-restart backoff.
+    pub async fn have_map_source(&self, key: &RecordKey) -> Option<HaveMapSource> {
+        self.inner.lock().await.have_map_sources.get(key).copied()
+    }
+
     pub async fn refresh_share(&self, route_id: &RouteId) -> Result<()> {
         let mut inner = self.inner.lock().await;
         let share = {
@@ -150,6 +185,9 @@ struct ShareResolverInner<C: Connection> {
     /// share.
     want_index_digest: [u8; 32],
     remote_shares: HashMap<RouteId, RemoteShareInfo>,
+    /// The have-map source of each resolved share, keyed by share key: whether
+    /// the last resolve read the peer's published record or assumed a full map.
+    have_map_sources: HashMap<RecordKey, HaveMapSource>,
     handlers: HandlerChain,
 }
 
@@ -160,6 +198,7 @@ impl<C: Connection + Send + Sync + 'static> ShareResolverInner<C> {
             root: root.to_path_buf(),
             want_index_digest,
             remote_shares: HashMap::new(),
+            have_map_sources: HashMap::new(),
             handlers: HandlerChain::default(),
         }
     }
@@ -200,7 +239,33 @@ impl<C: Connection + Send + Sync + 'static> ShareResolverInner<C> {
 
         let have_map = match header.have_map() {
             Some(have_map_ref) => {
-                StableHaveMap::read_remote(&mut self.conn, have_map_ref.key(), &index).await?
+                match StableHaveMap::read_remote(&mut self.conn, have_map_ref.key(), &index).await {
+                    Ok(have_map) => {
+                        self.have_map_sources
+                            .insert(key.clone(), HaveMapSource::Published);
+                        have_map
+                    }
+                    // The have map is a lease-filtering optimization, not a fetch
+                    // dependency: the seeder creates the record in
+                    // `ShareAnnounce::new` but writes it only on its first sync,
+                    // so a share resolved in that window references a record key
+                    // that is not yet in the DHT. The wanted-piece plan comes from
+                    // the index, and the seeder's `has_piece` guard replies `None`
+                    // for pieces it lacks, so assume the peer has every piece
+                    // instead of treating the missing record as terminal. An empty
+                    // map (record present, zero bits) is a positive statement that
+                    // the peer has nothing yet and keeps its own value.
+                    Err(err) if is_key_not_found(&err) => {
+                        warn!(
+                            ?key,
+                            "have map not published yet; assuming the peer has every piece"
+                        );
+                        self.have_map_sources
+                            .insert(key.clone(), HaveMapSource::AssumedFull);
+                        assumed_full_have_map(&index)
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             None => {
                 return Err(Error::msg("missing have map"));
@@ -395,11 +460,12 @@ impl UpdateHandler for DeadRoutesHandler {
 mod tests {
     use std::{str::FromStr, sync::Arc};
 
-    use stigmerge_fileindex::Indexer;
+    use stigmerge_fileindex::{Indexer, BLOCK_SIZE_BYTES, PIECE_SIZE_BLOCKS};
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
     use veilid_core::{
-        BareRouteId, DHTSchema, RecordKey, RouteId, ValueSubkeyRangeSet, CRYPTO_KIND_VLD0,
+        BareRouteId, DHTSchema, RecordKey, RouteId, ValueSubkeyRangeSet, VeilidAPIError,
+        CRYPTO_KIND_VLD0,
     };
     use veilnet::connection::{
         testing::{create_test_api, StubAPI, StubConnection, StubRoutingContext},
@@ -408,9 +474,10 @@ mod tests {
 
     use crate::{
         content_addressable::ContentAddressable,
+        piece_map::PieceMap,
         proto::{Encoder, HaveMapRef, Header, PeerMapRef},
         retry::Retry,
-        share_resolver::{dead_routes_update_handler, ShareResolver},
+        share_resolver::{dead_routes_update_handler, HaveMapSource, ShareResolver},
         tests::temp_file,
     };
 
@@ -671,5 +738,184 @@ mod tests {
 
         // Service run terminates with either cancelled or receive error
         resolver_task.await.unwrap_err();
+    }
+
+    /// A share whose seeder has not yet written its have-map record must not
+    /// kill the resolver. The have-map read fails with `KeyNotFound` (the record
+    /// is created in `ShareAnnounce::new` but only written on the seeder's first
+    /// sync), and the resolver substitutes a full map sized by the index's piece
+    /// count instead of propagating. The have map only filters which pieces a
+    /// peer can serve; the wanted-piece plan comes from the index, and the
+    /// seeder's `has_piece` guard rejects pieces it lacks. Reverting the
+    /// optimistic fallback makes `add_share` fail with the injected `KeyNotFound`
+    /// and this test fails.
+    #[tokio::test]
+    async fn test_key_not_found_have_map_resolves_with_assumed_full_map() {
+        // Two pieces: the assumed-full map must cover both.
+        let tf = temp_file(0xa5u8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS * 2);
+        let index = Indexer::from_file(tf.path())
+            .await
+            .expect("indexer")
+            .index()
+            .await
+            .expect("index");
+        let n_pieces = index.payload().pieces().len();
+        assert_eq!(n_pieces, 2, "the fixture must offer two pieces");
+
+        let temp_dir = TempDir::new().unwrap();
+        let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+        let real_rc = veilid_api.routing_context().unwrap();
+        let mut api = StubAPI::new(veilid_api);
+        api.import_remote_private_route = Arc::new(std::sync::Mutex::new(|_route_data| {
+            Ok(RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0u8; 32])))
+        }));
+        let mut rc = StubRoutingContext::new(api);
+
+        let get_dht_calls = Arc::new(std::sync::Mutex::new(vec![]));
+        let (share_key, have_map_key) = stub_share_reads(
+            real_rc.clone(),
+            &mut rc,
+            &index,
+            None,
+            get_dht_calls.clone(),
+        )
+        .await;
+
+        // Read the share's header and index values back so the override below can
+        // keep serving them; the have-map read is the one that fails.
+        let mut share_values = std::collections::HashMap::new();
+        for subkey in 0..2u32 {
+            let value = real_rc
+                .get_dht_value(share_key.clone(), subkey, false)
+                .await
+                .unwrap()
+                .expect("local DHT value");
+            share_values.insert((share_key.clone(), subkey), value);
+        }
+
+        // The have-map read fails with `KeyNotFound`: the seeder created the
+        // record but has not written it yet. This is the same error the
+        // production `open_dht_record`/`read_keys` path surfaces for a
+        // not-yet-published have-map record; `is_key_not_found` matches it.
+        {
+            let have_map_key = have_map_key.clone();
+            let get_dht_calls = get_dht_calls.clone();
+            rc.get_dht_value =
+                Arc::new(tokio::sync::Mutex::new(move |key: RecordKey, subkey, _| {
+                    get_dht_calls.lock().unwrap().push((key.clone(), subkey));
+                    if key == have_map_key {
+                        return Err(VeilidAPIError::key_not_found(key.opaque()));
+                    }
+                    Ok(share_values.get(&(key, subkey)).cloned())
+                }));
+        }
+
+        let watch_calls = Arc::new(std::sync::Mutex::new(vec![]));
+        {
+            let watch_calls = watch_calls.clone();
+            rc.watch_dht_values =
+                Arc::new(tokio::sync::Mutex::new(move |key: RecordKey, _, _, _| {
+                    watch_calls.lock().unwrap().push(key);
+                    Ok(true)
+                }));
+        }
+        let mut conn = StubConnection::new(rc);
+        conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+        let resolver = ShareResolver::new_task(conn, index.root(), [0u8; 32]);
+
+        // Resolution proceeds instead of dying with `Key not found`.
+        let share_info = resolver
+            .add_share(&share_key)
+            .await
+            .expect("a not-yet-published have map must not be terminal");
+
+        // The substituted map carries every piece, sized by the index's piece
+        // count, and is recorded as assumed (not published).
+        for piece_index in 0..n_pieces {
+            assert!(
+                share_info.have_map.get(piece_index as u32),
+                "the assumed map must carry piece {piece_index}"
+            );
+        }
+        assert_eq!(
+            share_info.have_map.as_ref().len(),
+            PieceMap::capacity(n_pieces),
+            "the assumed map must be sized by the index's piece count"
+        );
+        assert_eq!(
+            resolver.have_map_source(&share_key).await,
+            Some(HaveMapSource::AssumedFull)
+        );
+        // Resolution completed fully: the share was watched.
+        assert_eq!(
+            watch_calls.lock().unwrap().as_slice(),
+            std::slice::from_ref(&share_key)
+        );
+    }
+
+    /// An empty have-map (record present, zero bits) is a positive statement that
+    /// the peer has nothing yet: it must NOT get the full-map fallback, which is
+    /// only for a missing record. The resolver keeps the empty map, so the peer
+    /// offers no pieces until it publishes more. This pins the boundary: a
+    /// fallback that also substituted on an empty map fails this test.
+    #[tokio::test]
+    async fn test_empty_have_map_does_not_get_full_map_fallback() {
+        let tf = temp_file(0xa5u8, BLOCK_SIZE_BYTES * PIECE_SIZE_BLOCKS * 2);
+        let index = Indexer::from_file(tf.path())
+            .await
+            .expect("indexer")
+            .index()
+            .await
+            .expect("index");
+        let n_pieces = index.payload().pieces().len();
+        assert_eq!(n_pieces, 2, "the fixture must offer two pieces");
+
+        let temp_dir = TempDir::new().unwrap();
+        let veilid_api = create_test_api(temp_dir.path()).await.unwrap();
+        let real_rc = veilid_api.routing_context().unwrap();
+        let mut api = StubAPI::new(veilid_api);
+        api.import_remote_private_route = Arc::new(std::sync::Mutex::new(|_route_data| {
+            Ok(RouteId::new(CRYPTO_KIND_VLD0, BareRouteId::new(&[0u8; 32])))
+        }));
+        let mut rc = StubRoutingContext::new(api);
+
+        let get_dht_calls = Arc::new(std::sync::Mutex::new(vec![]));
+        // `stub_share_reads` writes a zero-filled have-map value: the record is
+        // present and the read succeeds, but no piece is set.
+        let (share_key, _have_map_key) = stub_share_reads(
+            real_rc.clone(),
+            &mut rc,
+            &index,
+            None,
+            get_dht_calls.clone(),
+        )
+        .await;
+
+        rc.watch_dht_values = Arc::new(tokio::sync::Mutex::new(
+            |_key, _range, _options, _handler| Ok(true),
+        ));
+        let mut conn = StubConnection::new(rc);
+        conn.require_attachment = Arc::new(tokio::sync::Mutex::new(|| Ok(())));
+
+        let resolver = ShareResolver::new_task(conn, index.root(), [0u8; 32]);
+
+        let share_info = resolver
+            .add_share(&share_key)
+            .await
+            .expect("an empty published have map resolves");
+
+        // The empty map is kept: no piece is offered, and the full-map fallback
+        // did not fire.
+        for piece_index in 0..n_pieces {
+            assert!(
+                !share_info.have_map.get(piece_index as u32),
+                "an empty published map must not be substituted with a full map"
+            );
+        }
+        assert_eq!(
+            resolver.have_map_source(&share_key).await,
+            Some(HaveMapSource::Published)
+        );
     }
 }
