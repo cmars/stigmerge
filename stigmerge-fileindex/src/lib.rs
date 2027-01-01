@@ -10,7 +10,7 @@ use flume::{unbounded, Receiver, Sender};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{File, OpenOptions},
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt},
     select, spawn,
     sync::watch,
     task::JoinSet,
@@ -355,8 +355,26 @@ impl Indexer {
 
     /// Calculate the payload layout for a file's contents.
     async fn index_spec(&self, file: impl AsRef<Path>) -> Result<PayloadSpec> {
-        let mut fh = File::open(file.as_ref()).await?;
-        let file_meta = fh.metadata().await?;
+        let fh = File::open(file.as_ref()).await?;
+        let file_len = fh.metadata().await?.len();
+        self.index_payload(fh, file_len, INDEX_BUFFER_SIZE, num_cpus::get())
+            .await
+    }
+
+    /// Calculate the payload layout by reading `reader` to completion. The
+    /// reader takes buffers from a pool and forwards them to scanners, which
+    /// hash pieces and return buffers for reuse. Production passes
+    /// INDEX_BUFFER_SIZE and one buffer per CPU.
+    async fn index_payload<R>(
+        &self,
+        mut reader: R,
+        file_len: u64,
+        buffer_size: usize,
+        pool_fill: usize,
+    ) -> Result<PayloadSpec>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
         let mut payload = PayloadSpec::default();
 
         let (chunk_tx, chunk_rx) = unbounded::<Option<ScanTask>>();
@@ -364,16 +382,14 @@ impl Indexer {
         let (pool_tx, pool_rx) = unbounded::<Vec<u8>>();
         let mut scanners = JoinSet::new();
 
-        let n_cpus = num_cpus::get();
-
         // Fill the pool with one buffer per scanner. The reader takes a
         // buffer from the pool before each read, which bounds in-flight
-        // memory to the pool size times INDEX_BUFFER_SIZE.
-        for _ in 0..n_cpus {
-            pool_tx.send_async(vec![0u8; INDEX_BUFFER_SIZE]).await?;
+        // memory to the pool size times the buffer size.
+        for _ in 0..pool_fill {
+            pool_tx.send_async(vec![0u8; buffer_size]).await?;
         }
 
-        for _ in 0..n_cpus {
+        for _ in 0..pool_fill {
             scanners.spawn(Self::scan(
                 chunk_tx.clone(),
                 chunk_rx.clone(),
@@ -383,7 +399,6 @@ impl Indexer {
         }
 
         let digest_progress_tx = self.digest_progress_tx.clone();
-        let file_len = file_meta.len();
         // The reader task reads the file in file order, updates the payload
         // digest sequentially, and forwards each chunk buffer to a scanner.
         let reader_task = spawn(async move {
@@ -393,8 +408,8 @@ impl Indexer {
                 loop {
                     let mut buf = pool_rx.recv_async().await?;
                     let mut total_rd = 0;
-                    while total_rd < INDEX_BUFFER_SIZE {
-                        let rd = fh.read(&mut buf[total_rd..INDEX_BUFFER_SIZE]).await?;
+                    while total_rd < buffer_size {
+                        let rd = reader.read(&mut buf[total_rd..]).await?;
                         if rd == 0 {
                             break;
                         }
@@ -434,7 +449,7 @@ impl Indexer {
                 recv_result = result_rx.recv_async() => {
                     let scan_result = recv_result?;
                     self.index_progress_tx.send_modify(|p| {
-                        p.length = TryInto::<u64>::try_into(file_meta.len()).unwrap();
+                        p.length = TryInto::<u64>::try_into(file_len).unwrap();
                         p.position += TryInto::<u64>::try_into(scan_result.piece.length).unwrap();
                     });
                     scan_results.push(scan_result);
@@ -609,7 +624,7 @@ impl PayloadSpec {
 }
 
 /// A chunk the reader sends to a scanner. The buffer comes from the pool and
-/// is always INDEX_BUFFER_SIZE long; len counts the valid bytes in it.
+/// is always `buffer_size` long; len counts the valid bytes in it.
 #[derive(Debug)]
 struct ScanTask {
     offset: usize,
@@ -659,6 +674,9 @@ impl PayloadPiece {
 
 #[cfg(test)]
 mod from_file_tests;
+
+#[cfg(test)]
+mod index_payload_tests;
 
 #[cfg(test)]
 mod want_have_tests;
