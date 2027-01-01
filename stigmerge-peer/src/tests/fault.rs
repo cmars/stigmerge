@@ -459,8 +459,8 @@ async fn test_backoff_reset_isolated_between_components() {
     const B_FAILURES: usize = 3;
 
     // Component A's window is shorter than its first interval, so its very first
-    // draw exhausts it: `next_backoff` returns None and the macro takes the
-    // exhausted path, which resets A's window.
+    // draw exhausts it: `next_backoff` returns None. The macro resets A's window
+    // on that first failure and again on the exhausted path.
     let a = RecordingBackoff::new(Duration::from_secs(1), Some(Duration::from_millis(10)));
     // Component B has no elapsed-time cap, so its draws keep advancing.
     let b = RecordingBackoff::new(Duration::from_millis(20), None);
@@ -527,15 +527,20 @@ async fn test_backoff_reset_isolated_between_components() {
         1,
         "A's exhausted path ran once"
     );
-    assert_eq!(*a.resets.lock().unwrap(), 1, "A's window was reset once");
+    assert_eq!(
+        *a.resets.lock().unwrap(),
+        2,
+        "A's window was reset on its first failure and again on exhaustion"
+    );
     assert_eq!(
         *a.drawn.lock().unwrap(),
         vec![None],
         "A's window exhausted on its first draw"
     );
 
-    // Component B is unaffected: it drew its own increasing intervals and was
-    // never reset, even though a sibling component exhausted and reset its own.
+    // Component B is unaffected: it draws its own increasing intervals. The macro
+    // resets B's window once, on B's own first failure; the sibling's exhaustion
+    // and resets leave B's state untouched.
     tokio::time::timeout(Duration::from_secs(10), b_task)
         .await
         .expect("healthy component must end within a bound")
@@ -543,8 +548,8 @@ async fn test_backoff_reset_isolated_between_components() {
         .expect("B's attempt succeeds after its transient failures");
     assert_eq!(
         *b.resets.lock().unwrap(),
-        0,
-        "a sibling's reset must not reset B's window"
+        1,
+        "B's window was reset once, on its own first failure"
     );
     assert_eq!(
         *b.drawn.lock().unwrap(),

@@ -12,9 +12,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Build
         run: cargo build --verbose --workspace
       - name: Run unit tests
         run: cargo test --verbose --workspace
       - name: Run integration tests
         run: ./scripts/e2e_seed_fetch.sh
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets
