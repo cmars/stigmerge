@@ -3296,7 +3296,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stigmerge"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "anyhow",
  "backoff",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "stigmerge_fileindex"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "anyhow",
  "flume 0.11.1",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "stigmerge_peer"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "anyhow",
  "backoff",

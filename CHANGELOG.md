@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [stigmerge-v0.6.6] - 2027-01-01
+
+### 🐛 Bug Fixes
+
+- *(docker)* Install tools without default features
+- *(docker)* Bump rust image base to 1.101
+- Hold the retry backoff lock only to pick the delay
+- Print the version banner on the --version path
+- Clear four deny-level clippy errors and gate clippy in CI
+- Enable sha2 asm for non-Windows builds
+- Fix the e2e runner for large-file transfer runs
+- Read the file once while indexing
+- Size the share record schema from the encoded index
+- Resolve a missing have-map optimistically and throttle peer restarts
+- Resolve a missing have-map optimistically at the bootstrap
+- Register initial-share peers and park the idle fetch loop
+- Add unit tests for the indexing buffer pool and read-failure path
+
+### 🧹 Other
+
+- Add a measure profile for perf runs
+- Add an index workload example for measurement
+
 ## [stigmerge-v0.6.5] - 2026-12-29
 
 ### 🧹 Fixes
